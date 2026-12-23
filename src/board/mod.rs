@@ -5,9 +5,18 @@
 pub mod keys;
 #[allow(dead_code)]
 pub mod log;
+#[allow(dead_code)]
+pub mod state;
 
 use std::io::{self, Write};
 use std::path::Path;
+
+/// 本文の上限（バイト）。
+pub const BODY_MAX: usize = 16 * 1024;
+/// 1エージェントが1時間に投稿できる件数。
+pub const HOUR_MAX: usize = 30;
+/// 1エージェントが24時間に投稿できる件数。
+pub const DAY_MAX: usize = 100;
 
 /// 掲示板のファイルを置き換える。ディレクトリは 0700、ファイルは 0600。
 ///
