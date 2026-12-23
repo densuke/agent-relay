@@ -568,7 +568,7 @@ fn board_loop(board: &board::BoardClient, out: &Stdout, running: &AtomicBool) {
         if let Some(e) = &error
             && error != last_error
         {
-            log(&format!("掲示板の確認に失敗: {e}"));
+            log(&format!("掲示板の確認に失敗: {}", board::one_line(e)));
         }
         last_error = error;
         std::thread::sleep(board::POLL);

@@ -26,6 +26,9 @@ const MAX_PAGES: usize = 100;
 /// 通知に id と投稿者を載せる件数。
 const LISTED: usize = 10;
 
+/// ログに出す失敗の文の長さ。
+const LOG_MAX: usize = 200;
+
 /// 末尾の `/mcp` を `/board/mcp` に替える。
 pub fn board_url(relay_url: &str) -> Option<String> {
     relay_url
@@ -120,6 +123,7 @@ impl Notifier {
     }
 
     /// 1回の確認。`last` は通知を書き出せてから進めるので、失敗したら次の回にやり直す。
+    /// 途中のページが失敗したら、取れた分までを知らせて進めたうえで失敗を返す。
     pub fn check(
         &mut self,
         mut fetch: impl FnMut(u64) -> Result<Value, String>,
@@ -127,9 +131,27 @@ impl Notifier {
     ) -> Result<(), String> {
         let mut next = *self;
         let mut digest = Digest::default();
-        for _ in 0..MAX_PAGES {
+        let mut rewound = false;
+        let mut failure = Ok(());
+        let mut pages = 0;
+        while pages < MAX_PAGES {
             let before = next.last;
-            let unread = fetch(before)?;
+            let unread = match fetch(before) {
+                Ok(unread) => unread,
+                Err(e) => {
+                    failure = Err(e);
+                    break;
+                }
+            };
+            // 掲示板が作り直されるか古い控えに戻ると id が巻き戻るので、最初から取り直す。
+            // 取り直しは1回の確認で一度だけ
+            if !rewound && unread["latest_id"].as_u64().is_some_and(|id| id < before) {
+                rewound = true;
+                next.last = 0;
+                digest = Digest::default();
+                continue;
+            }
+            pages += 1;
             digest.add(&next.take(&unread));
             let full = unread["posts"].as_array().is_some_and(|p| p.len() >= PAGE);
             if !full || next.last == before {
@@ -142,8 +164,17 @@ impl Notifier {
             return Err("通知を書き出せません".into());
         }
         *self = next;
-        Ok(())
+        failure
     }
+}
+
+/// ログに出す文。サーバーが返した文も混じるので、制御文字を落として切り詰める。
+pub fn one_line(message: &str) -> String {
+    message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(LOG_MAX)
+        .collect()
 }
 
 /// 通知に要る分だけを集める。件数がいくら多くても大きくならない。
@@ -307,5 +338,123 @@ mod tests {
             )
             .unwrap();
         assert_eq!(calls, 2);
+    }
+
+    /// `after` より後だけを返し、`latest_id` を添える偽のサーバー。
+    fn serve(latest: Value, ids: &[u64], after: u64) -> Result<Value, String> {
+        let posts: Vec<_> = ids
+            .iter()
+            .filter(|id| **id > after)
+            .map(|id| (*id, "muse", true))
+            .collect();
+        let mut v = unread(&posts);
+        v["latest_id"] = latest;
+        Ok(v)
+    }
+
+    #[test]
+    fn idが巻き戻ったら最初から取り直して一度だけ知らせる() {
+        let mut n = Notifier { last: 100 };
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            n.check(
+                |after| serve(json!(3), &[2], after),
+                |v| {
+                    sent.push(v.clone());
+                    true
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["params"]["meta"]["message_id"], "2");
+        assert_eq!(n.last, 2);
+    }
+
+    #[test]
+    fn 取り直しは1回の確認で一度だけ() {
+        let mut calls = 0;
+        let mut n = Notifier { last: 100 };
+        n.check(
+            |_| {
+                calls += 1;
+                // 取り直した後も latest_id より大きい id が返る、おかしな応答
+                let mut v = unread(&[(9, "muse", false)]);
+                v["latest_id"] = json!(3);
+                Ok(v)
+            },
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn latest_idが数値でなければ何も変えない() {
+        for latest in [Value::Null, json!("3")] {
+            let mut n = Notifier { last: 100 };
+            n.check(
+                |after| serve(latest.clone(), &[2], after),
+                |_| panic!("通知しない"),
+            )
+            .unwrap();
+            assert_eq!(n.last, 100);
+        }
+    }
+
+    #[test]
+    fn 途中のページが失敗したら取れた分を知らせて次はその続きから() {
+        let first: Vec<_> = (1..=PAGE as u64).map(|i| (i, "muse", true)).collect();
+        let mut n = Notifier::default();
+        let mut sent = 0;
+        let result = n.check(
+            |after| match after {
+                0 => Ok(unread(&first)),
+                _ => Err("届かない".into()),
+            },
+            |_| {
+                sent += 1;
+                true
+            },
+        );
+        assert_eq!(result, Err("届かない".into()));
+        assert_eq!((sent, n.last), (1, PAGE as u64));
+
+        let mut afters = Vec::new();
+        n.check(
+            |after| {
+                afters.push(after);
+                Ok(unread(&[]))
+            },
+            |_| panic!("通知しない"),
+        )
+        .unwrap();
+        assert_eq!(afters, [PAGE as u64]);
+    }
+
+    #[test]
+    fn ページ数の上限で打ち切る() {
+        let mut calls = 0;
+        let mut n = Notifier::default();
+        n.check(
+            |after| {
+                calls += 1;
+                let page: Vec<_> = (after + 1..=after + PAGE as u64)
+                    .map(|i| (i, "muse", false))
+                    .collect();
+                Ok(unread(&page))
+            },
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(calls, MAX_PAGES);
+        assert_eq!(n.last, (MAX_PAGES * PAGE) as u64);
+    }
+
+    #[test]
+    fn ログに出す文は制御文字を落として200文字まで() {
+        let s = one_line(&format!("a\n\u{1b}[31m{}", "あ".repeat(300)));
+        assert!(s.starts_with("a[31mあ"), "{s}");
+        assert_eq!(s.chars().count(), 200);
     }
 }
