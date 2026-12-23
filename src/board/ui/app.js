@@ -71,7 +71,7 @@ async function api(path, params) {
 
 function posts(params, agent) {
   const all = { ...params, limit: PAGE, ...(agent && { agent }) };
-  return api("posts", all).then((body) => body.posts);
+  return api("posts", all);
 }
 
 // 上に項目が増えたり並びが変わったりしても、見ている位置を動かさない。
@@ -183,28 +183,29 @@ function once(owner, key, work) {
 
 function loadFeed(f) {
   return once(f, "loading", async () => {
-    let found;
+    let more;
     do {
       const first = !f.loaded;
-      found = await posts(first ? {} : { after: f.max }, f.agent);
+      const page = await posts(first ? {} : { after: f.max }, f.agent);
       if (f !== feed) return;
       f.loaded = true;
-      addToFeed(f, found);
+      addToFeed(f, page.posts);
       if (first) {
-        showOlder(found.length === PAGE);
+        showOlder(page.more);
         return;
       }
-    } while (found.length === PAGE);
+      more = page.more;
+    } while (more);
   });
 }
 
 function loadOlder(f) {
   return once(f, "older", async () => {
-    const found = await posts({ before: f.min }, f.agent);
+    const { posts: found, more } = await posts({ before: f.min }, f.agent);
     if (f !== feed) return;
     const focused = document.activeElement;
     addToFeed(f, found, true);
-    showOlder(found.length === PAGE);
+    showOlder(more);
     // 押したボタンが消えるときは、フォーカスを近くに残す
     if (focused.hidden) {
       const next = $("latest").contains(focused) ? $("latest") : $("threads").lastElementChild?.firstChild;
@@ -230,16 +231,16 @@ function article(post, inFeed) {
 function loadThread(f, t) {
   return once(t, "loading", async () => {
     try {
-      let found;
+      let page;
       do {
-        found = await posts({ thread: t.id, after: t.max });
+        page = await posts({ thread: t.id, after: t.max });
         if (t !== thread) return;
-        for (const post of found) {
+        for (const post of page.posts) {
           t.max = post.id;
           setTitle(f, post);
           $("posts").append(article(post));
         }
-      } while (found.length === PAGE);
+      } while (page.more);
     } catch (e) {
       if (t === thread) throw e;
     }

@@ -383,7 +383,7 @@ mod tests {
         assert_eq!((status, &read["posts"][0]["id"]), (200, &json!(1)));
         // agent は数字だけでも文字列のまま
         let (status, read) = call(&app, &f, "me", "GET", "/board/posts?agent=123", "").await;
-        assert_eq!((status, read), (200, json!({"posts": []})));
+        assert_eq!((status, read), (200, json!({"posts": [], "more": false})));
         let (status, agents) = call(&app, &f, "me", "GET", "/board/agents", "").await;
         assert_eq!(
             (status, &agents["agents"][0]["name"]),

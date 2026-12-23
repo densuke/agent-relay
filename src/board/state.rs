@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::log::{Limits, Log, Post, Query};
-use super::{BODY_MAX, DAY_MAX, HOUR_MAX};
+use super::log::{Limits, Log, Post, Query, page};
+use super::{BODY_MAX, DAY_MAX, HOUR_MAX, PAGE_BYTES};
 
 const FILE: &str = "cursors.json";
 const HOUR: u64 = 60 * 60;
@@ -38,8 +38,8 @@ pub struct Unread {
     pub cursor: u64,
     pub latest_id: u64,
     pub oldest_id: u64,
-    /// `posts` に載せきれなかった未読の件数。アーカイブの分も数える
-    pub remaining: usize,
+    /// `posts` より後にも未読がある
+    pub more: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -206,33 +206,35 @@ impl Board {
 
     /// 既読位置が保持範囲より古ければ、アーカイブも読む。
     pub fn unread(&self, agent: &str, after: u64, limit: usize) -> Result<Unread, BoardError> {
+        self.unread_within(agent, after, limit, PAGE_BYTES)
+    }
+
+    fn unread_within(
+        &self,
+        agent: &str,
+        after: u64,
+        limit: usize,
+        max: usize,
+    ) -> Result<Unread, BoardError> {
         let cursor = self.cursor(agent).cursor;
-        let mut posts = Vec::new();
-        let mut remaining = 0;
-        for post in self
+        let others = self
             .log
             .ascending(cursor.max(after), None)
             .map_err(io_error)?
-        {
-            let post = post.map_err(io_error)?;
-            if post.from == agent {
-                continue;
-            }
-            if posts.len() < limit {
-                posts.push(UnreadPost {
+            .filter(|post| post.as_ref().map_or(true, |p| p.from != agent))
+            .map(|post| {
+                post.map(|post| UnreadPost {
                     for_me: post.to.is_empty() || post.to.iter().any(|name| name == agent),
                     post: post.into_owned(),
-                });
-            } else {
-                remaining += 1;
-            }
-        }
+                })
+            });
+        let (posts, more) = page(others, limit, max).map_err(io_error)?;
         Ok(Unread {
             posts,
             cursor,
             latest_id: self.log.latest_id(),
             oldest_id: self.log.oldest_id(),
-            remaining,
+            more,
         })
     }
 
@@ -261,7 +263,8 @@ impl Board {
         Ok(id)
     }
 
-    pub fn read(&self, q: &Query) -> Result<Vec<Post>, BoardError> {
+    /// 2つ目の値は、読んだ向きに続きがあるか。
+    pub fn read(&self, q: &Query) -> Result<(Vec<Post>, bool), BoardError> {
         self.log.read(q).map_err(io_error)
     }
 
@@ -348,7 +351,7 @@ mod tests {
         assert_eq!(ids(&board.unread("duet", 0, 50).unwrap()), [1, 2]);
         assert_eq!(ids(&board.unread("duet", 0, 50).unwrap()), [1, 2]);
         let first = board.unread("duet", 0, 1).unwrap();
-        assert_eq!((ids(&first), first.remaining), (vec![1], 1));
+        assert_eq!((ids(&first), first.more), (vec![1], true));
         board.ack("duet", 1, 10).unwrap();
         assert_eq!(ids(&board.unread("duet", 0, 50).unwrap()), [2]);
     }
@@ -439,7 +442,7 @@ mod tests {
 
         let unread = board.unread("duet", 3, 50).unwrap();
         assert_eq!(ids(&unread), [4, 5]);
-        assert_eq!((unread.cursor, unread.remaining), (1, 0));
+        assert_eq!((unread.cursor, unread.more), (1, false));
     }
 
     #[test]
@@ -587,7 +590,7 @@ mod tests {
             let got = ids(&page);
             assert!(!got.is_empty(), "{seen:?}");
             seen.extend(&got);
-            assert_eq!(page.remaining, expected.len() - seen.len());
+            assert_eq!(page.more, seen.len() < expected.len());
             board.ack("duet", got[got.len() - 1], 0).unwrap();
         }
         assert_eq!(seen, expected);
@@ -658,5 +661,84 @@ mod tests {
         fill(&mut board, "muse", 30, 0);
 
         assert!(say(&mut board, "duet", 0).is_ok());
+    }
+
+    /// muse が本文 `body` を `n` 件投稿した掲示板。時刻は投稿の上限にかからないようにずらす。
+    fn big(dir: &TempDir, max_posts: usize, body: &str, n: u64) -> Board {
+        let limits = Limits {
+            max_posts,
+            ..Limits::default()
+        };
+        let mut board = Board::open(&dir.0, limits).unwrap();
+        for i in 0..n {
+            send(&mut board, "muse", new_post(body, &[], None), i * 200).unwrap();
+        }
+        board
+    }
+
+    /// 未読を1ページずつ `ack` して、受け取った id を順に返す。
+    fn drain(board: &mut Board, max: usize) -> Vec<u64> {
+        let mut seen = Vec::new();
+        loop {
+            let unread = board.unread_within("duet", 0, 200, max).unwrap();
+            let size: usize = unread
+                .posts
+                .iter()
+                .map(|p| serde_json::to_vec(p).unwrap().len())
+                .sum();
+            assert!(unread.posts.len() == 1 || size <= max);
+            seen.extend(ids(&unread));
+            board.ack("duet", *seen.last().unwrap(), 0).unwrap();
+            if !unread.more {
+                return seen;
+            }
+        }
+    }
+
+    #[test]
+    fn 大きい投稿は件数に届かなくても区切る() {
+        // 2つ目はアーカイブをまたぐ
+        for (name, max_posts) in [("page", 100), ("page-archived", 8)] {
+            let dir = TempDir::new(name);
+            let mut board = big(&dir, max_posts, &"a".repeat(BODY_MAX), 40);
+
+            let first = board.unread("duet", 0, 200).unwrap();
+            assert!(first.more && first.posts.len() > 1);
+            assert_eq!(ids(&first)[0], 1);
+            assert_eq!(drain(&mut board, PAGE_BYTES), (1..=40).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn 膨らむ本文は膨らんだ大きさで数える() {
+        let dir = TempDir::new("escaped");
+        // JSON では1文字が6バイトになる
+        let mut board = big(&dir, 100, &"\u{1}".repeat(BODY_MAX), 5);
+
+        let unread = board.unread("duet", 0, 200).unwrap();
+        assert_eq!((ids(&unread), unread.more), (vec![1, 2], true));
+        assert_eq!(drain(&mut board, PAGE_BYTES), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn 一件で上限を超えても返す() {
+        let dir = TempDir::new("oversized");
+        let mut board = big(&dir, 4, "本文", 9);
+
+        let unread = board.unread_within("duet", 0, 200, 1).unwrap();
+        assert_eq!((ids(&unread), unread.more), (vec![1], true));
+        assert_eq!(drain(&mut board, 1), (1..=9).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn 丁度limit件で終わるときはmoreが偽() {
+        let dir = TempDir::new("exact");
+        let mut board = big(&dir, 4, "本文", 9);
+        // 後ろに自分の投稿しか残っていなければ、未読の続きはない
+        fill(&mut board, "duet", 3, 0);
+
+        let unread = board.unread("duet", 0, 9).unwrap();
+        assert_eq!((unread.posts.len(), unread.more), (9, false));
+        assert!(board.unread("duet", 0, 8).unwrap().more);
     }
 }

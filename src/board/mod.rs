@@ -34,6 +34,8 @@ use std::path::Path;
 
 /// 本文の上限（バイト）。
 pub const BODY_MAX: usize = 16 * 1024;
+/// 1回の応答に載せる投稿の上限。投稿を JSON にした長さの合計で数える。
+pub const PAGE_BYTES: usize = 256 * 1024;
 /// 1エージェントが1時間に投稿できる件数。
 pub const HOUR_MAX: usize = 30;
 /// 1エージェントが24時間に投稿できる件数。

@@ -14,13 +14,10 @@ pub const POLL: Duration = Duration::from_secs(15);
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 応答の読み込み上限。本文が制御文字だらけの 200 件は ureq の既定（10MB）を超える。
-const MAX_RESPONSE: u64 = 32 * 1024 * 1024;
-
-/// 1回に取る未読の件数。
+/// 1回に取る未読の件数。応答は大きさでも区切られるので、これより少なくても続きがあることがある。
 const PAGE: usize = 200;
 
-// shortcut: 1回の確認は 100 ページ（20,000 件）まで。残りは次の回に知らせる
+// shortcut: 1回の確認は 100 ページ（多くて 20,000 件）まで。残りは次の回に知らせる
 const MAX_PAGES: usize = 100;
 
 /// 通知に id と投稿者を載せる件数。
@@ -69,8 +66,6 @@ impl BoardClient {
             .send(body.to_string())
             .map_err(|e| format!("掲示板へ届きません: {e}"))?
             .body_mut()
-            .with_config()
-            .limit(MAX_RESPONSE)
             .read_to_string()
             .map_err(|e| format!("応答を読めません: {e}"))?;
         let mut v: Value =
@@ -153,8 +148,7 @@ impl Notifier {
             }
             pages += 1;
             digest.add(&next.take(&unread));
-            let full = unread["posts"].as_array().is_some_and(|p| p.len() >= PAGE);
-            if !full || next.last == before {
+            if unread["more"] != true || next.last == before {
                 break;
             }
         }
@@ -246,7 +240,13 @@ mod tests {
                 json!({ "id": id, "from": from, "for_me": for_me, "body": "本文は出さない" })
             })
             .collect();
-        json!({ "posts": posts })
+        json!({ "posts": posts, "more": false })
+    }
+
+    /// 続きがあると言う応答。
+    fn with_more(mut unread: Value) -> Value {
+        unread["more"] = json!(true);
+        unread
     }
 
     #[test]
@@ -305,7 +305,9 @@ mod tests {
     fn 複数ページは1つの通知になり書き出せなければやり直す() {
         let page = |after: u64| {
             let ids = after + 1..=(after + PAGE as u64).min(250);
-            Ok(unread(&ids.map(|i| (i, "muse", true)).collect::<Vec<_>>()))
+            let mut page = unread(&ids.map(|i| (i, "muse", true)).collect::<Vec<_>>());
+            page["more"] = json!(after + (PAGE as u64) < 250);
+            Ok(page)
         };
         let mut n = Notifier::default();
         assert!(n.check(page, |_| false).is_err());
@@ -325,6 +327,38 @@ mod tests {
     }
 
     #[test]
+    fn 件数が少なくてもmoreなら続けて取る() {
+        let mut afters = Vec::new();
+        let mut n = Notifier::default();
+        n.check(
+            |after| {
+                afters.push(after);
+                let page = unread(&[(after + 1, "muse", true)]);
+                Ok(if after < 2 { with_more(page) } else { page })
+            },
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!((afters, n.last), (vec![0, 1, 2], 3));
+    }
+
+    #[test]
+    fn moreが偽なら200件でも止まる() {
+        let page: Vec<_> = (1..=PAGE as u64).map(|i| (i, "muse", false)).collect();
+        let mut calls = 0;
+        Notifier::default()
+            .check(
+                |_| {
+                    calls += 1;
+                    Ok(unread(&page))
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     fn 進まない応答でも1回の確認は終わる() {
         let same: Vec<_> = (1..=PAGE as u64).map(|i| (i, "muse", false)).collect();
         let mut calls = 0;
@@ -332,7 +366,7 @@ mod tests {
             .check(
                 |_| {
                     calls += 1;
-                    Ok(unread(&same))
+                    Ok(with_more(unread(&same)))
                 },
                 |_| true,
             )
@@ -409,7 +443,7 @@ mod tests {
         let mut sent = 0;
         let result = n.check(
             |after| match after {
-                0 => Ok(unread(&first)),
+                0 => Ok(with_more(unread(&first))),
                 _ => Err("届かない".into()),
             },
             |_| {
@@ -442,7 +476,7 @@ mod tests {
                 let page: Vec<_> = (after + 1..=after + PAGE as u64)
                     .map(|i| (i, "muse", false))
                     .collect();
-                Ok(unread(&page))
+                Ok(with_more(unread(&page)))
             },
             |_| true,
         )

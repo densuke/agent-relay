@@ -158,7 +158,8 @@ impl Service {
             agent: string(args, "agent")?,
             limit: limit(args)?,
         };
-        Ok(json!({ "posts": lock(board).read(&query)? }))
+        let (posts, more) = lock(board).read(&query)?;
+        Ok(json!({ "posts": posts, "more": more }))
     }
 
     pub fn agents(&self) -> Result<Value, ApiError> {
@@ -356,8 +357,8 @@ pub(crate) mod tests {
 
         let unread = f.svc.unread(&duet, &json!({"limit": 2})).unwrap();
         assert_eq!(
-            (&unread["remaining"], &unread["cursor"]),
-            (&json!(1), &json!(0))
+            (&unread["more"], &unread["cursor"]),
+            (&json!(true), &json!(0))
         );
         assert_eq!(
             f.svc.ack(&duet, &json!({"id": 2}), 5),
