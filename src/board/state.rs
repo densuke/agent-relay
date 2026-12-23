@@ -34,6 +34,8 @@ pub enum BoardError {
 
 #[derive(Debug, Serialize)]
 pub struct Unread {
+    /// 読んでいる本人の名前。自分の返信を `from` で見分けるために返す
+    pub me: String,
     pub posts: Vec<UnreadPost>,
     pub cursor: u64,
     pub latest_id: u64,
@@ -230,6 +232,7 @@ impl Board {
             });
         let (posts, more) = page(others, limit, max).map_err(io_error)?;
         Ok(Unread {
+            me: agent.into(),
             posts,
             cursor,
             latest_id: self.log.latest_id(),
@@ -463,7 +466,8 @@ mod tests {
         for body in ["", " \n\t　"] {
             invalid(send(&mut board, "muse", new_post(body, &[], None), 0));
         }
-        assert_eq!(board.unread("duet", 0, 50).unwrap().latest_id, 0);
+        let unread = board.unread("duet", 0, 50).unwrap();
+        assert_eq!((unread.me.as_str(), unread.latest_id), ("duet", 0));
     }
 
     #[test]
