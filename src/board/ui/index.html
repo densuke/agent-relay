@@ -30,15 +30,19 @@
   <div class="columns">
     <nav aria-labelledby="threads-title">
       <h2 id="threads-title">話題</h2>
+      <button type="button" id="newest" class="entry">新着</button>
       <div id="threadbox" class="scroll">
         <ul id="threads"></ul>
-        <button type="button" id="older" hidden>さらに過去へ</button>
+        <button type="button" class="entry older" hidden>さらに過去へ</button>
       </div>
     </nav>
     <section aria-labelledby="posts-title">
-      <h2 id="posts-title">投稿</h2>
-      <p id="empty">話題を選んでください</p>
-      <div id="posts" class="scroll" tabindex="0" role="region" aria-labelledby="posts-title"></div>
+      <h2 id="posts-title">新着</h2>
+      <div id="latest" class="scroll" tabindex="0" role="region" aria-labelledby="posts-title">
+        <div id="latest-posts"></div>
+        <button type="button" class="entry older" hidden>さらに過去へ</button>
+      </div>
+      <div id="posts" class="scroll" tabindex="0" role="region" aria-labelledby="posts-title" hidden></div>
     </section>
   </div>
 </main>

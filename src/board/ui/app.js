@@ -54,50 +54,91 @@ function posts(params, agent) {
   return api("posts", all).then((body) => body.posts);
 }
 
-// 上に項目が増えても、見ている位置を動かさない。
-function keepPlace(box, change) {
-  const top = box.getBoundingClientRect().top;
-  const anchor = box.scrollTop > 0 && [...box.querySelectorAll("li")].find((li) => li.getBoundingClientRect().bottom > top);
+// 上に項目が増えたり並びが変わったりしても、見ている位置を動かさない。
+// items のうち見えている最初のものを基準にする。box がスクロールしない幅では、ページの側を動かす。
+function keepPlace(box, items, change) {
+  const boxTop = box.getBoundingClientRect().top;
+  const away = box.scrollTop > 0 || boxTop < 0;
+  const top = Math.max(boxTop, 0);
+  const anchor = away && items.find((item) => item.getBoundingClientRect().bottom > top);
   const before = anchor && anchor.getBoundingClientRect().top;
   change();
-  if (anchor) box.scrollTop += anchor.getBoundingClientRect().top - before;
+  if (!anchor) return;
+  box.scrollTop += anchor.getBoundingClientRect().top - before;
+  window.scrollBy(0, anchor.getBoundingClientRect().top - before);
 }
 
-// 話題は id の新しい順。既にある要素は動かさない（キーボードの位置を失わないため）。
-function threadButton(f, id) {
-  let button = f.buttons.get(id);
-  if (button) return button;
-  button = element("button");
+function setCurrent(button, current) {
+  if (current) button.setAttribute("aria-current", "true");
+  else button.removeAttribute("aria-current");
+}
+
+function threadEntry(f, id) {
+  let entry = f.entries.get(id);
+  if (entry) return entry;
+  const button = element("button", undefined, "entry");
   button.type = "button";
-  button.append(element("span", `#${id}`, "id"), element("bdi", f.titles.get(id) ?? ""));
+  const title = element("bdi", f.titles.get(id) ?? "");
+  const last = element("span", undefined, "last");
+  button.append(element("span", `#${id}`, "id"), title, last);
   button.addEventListener("click", () => select(id));
-  if (thread?.id === id) button.setAttribute("aria-current", "true");
+  setCurrent(button, thread?.id === id);
   const item = element("li");
-  item.dataset.id = id;
   item.append(button);
+  entry = { item, button, title, last, latest: 0 };
+  f.entries.set(id, entry);
+  return entry;
+}
+
+// 話題は最後の投稿が新しい順。古い投稿を読み足しても、latest は下がらず順番も変わらない。
+function placeThread(f, post) {
+  const entry = threadEntry(f, post.thread);
+  entry.latest = post.id;
+  entry.item.dataset.latest = post.id;
+  entry.last.textContent = `${f.agent ? "該当する最新の投稿" : "最新の投稿"} #${post.id} ${when(post.at)}`;
   const list = $("threads");
-  list.insertBefore(item, [...list.children].find((li) => Number(li.dataset.id) < id) ?? null);
-  f.buttons.set(id, button);
-  return button;
+  const next = [...list.children].find((li) => li !== entry.item && Number(li.dataset.latest) < post.id);
+  list.insertBefore(entry.item, next ?? null);
 }
 
 function setTitle(f, post) {
   if (post.id !== post.thread) return;
   const title = post.body.split("\n", 1)[0];
   f.titles.set(post.id, title);
-  const button = f.buttons.get(post.id);
-  if (button) button.lastChild.textContent = title;
+  const entry = f.entries.get(post.id);
+  if (entry) entry.title.textContent = title;
 }
 
-function addToFeed(f, found) {
-  keepPlace($("threadbox"), () => {
-    for (const post of found) {
-      f.min = Math.min(f.min, post.id);
-      f.max = Math.max(f.max, post.id);
-      setTitle(f, post);
-      threadButton(f, post.thread);
-    }
+// found は古い順。新着は新しい順に並べるので、新しい分は上に、過去の分は下に足す。
+function addToFeed(f, found, older) {
+  const moved = new Map();
+  for (const post of found) {
+    f.min = Math.min(f.min, post.id);
+    f.max = Math.max(f.max, post.id);
+    setTitle(f, post);
+    const known = moved.get(post.thread)?.id ?? f.entries.get(post.thread)?.latest ?? 0;
+    if (post.id > known) moved.set(post.thread, post);
+  }
+
+  const staying = new Set($("threads").children);
+  for (const id of moved.keys()) staying.delete(f.entries.get(id)?.item);
+  const focused = document.activeElement;
+  keepPlace($("threadbox"), [...staying], () => {
+    for (const post of moved.values()) placeThread(f, post);
   });
+  // 要素を移すとフォーカスが外れるので戻す
+  if (focused !== document.activeElement) focused.focus({ preventScroll: true });
+
+  const box = $("latest-posts");
+  keepPlace($("latest"), [...box.children], () => {
+    const articles = found.map((post) => article(post, true)).reverse();
+    if (older) box.append(...articles);
+    else box.prepend(...articles);
+  });
+}
+
+function showOlder(visible) {
+  for (const button of document.querySelectorAll(".older")) button.hidden = !visible;
 }
 
 async function loadFeed(f) {
@@ -112,7 +153,7 @@ async function loadFeed(f) {
       addToFeed(f, found);
       if (first) {
         f.loaded = true;
-        $("older").hidden = found.length < PAGE;
+        showOlder(found.length === PAGE);
         return;
       }
     } while (found.length === PAGE);
@@ -127,22 +168,28 @@ async function loadOlder(f) {
   try {
     const found = await posts({ before: f.min }, f.agent);
     if (f !== feed) return;
-    const focused = document.activeElement === $("older");
-    addToFeed(f, found);
-    $("older").hidden = found.length < PAGE;
-    if (focused && $("older").hidden) $("threads").lastElementChild?.firstChild.focus();
+    const focused = document.activeElement;
+    addToFeed(f, found, true);
+    showOlder(found.length === PAGE);
+    // 押したボタンが消えるときは、フォーカスを近くに残す
+    if (focused.hidden) {
+      const next = $("latest").contains(focused) ? $("latest") : $("threads").lastElementChild?.firstChild;
+      next?.focus({ preventScroll: true });
+    }
   } finally {
     f.older = false;
   }
 }
 
-function article(post) {
+// 投稿の描き方はここだけ。inFeed では、返信がどの話題のものかも示す。
+function article(post, inFeed) {
   const head = element("header");
   head.append(
     element("span", `#${post.id}`, "id"),
     element("strong", `${post.from} → ${post.to.join(", ") || "全員"}`),
     element("time", when(post.at)),
   );
+  if (inFeed && post.thread !== post.id) head.append(element("span", `話題 #${post.thread} への返信`));
   const box = element("article");
   box.append(head, element("div", post.body, "body"));
   return box;
@@ -169,22 +216,24 @@ async function loadThread(f, t) {
   }
 }
 
+// id が null なら新着。
 function select(id) {
-  if (thread?.id === id) return;
-  thread = { id, max: 0, busy: false };
-  for (const [other, button] of feed.buttons) {
-    if (other === id) button.setAttribute("aria-current", "true");
-    else button.removeAttribute("aria-current");
-  }
-  clearPosts(`#${id} の投稿`);
-  sync(loadThread(feed, thread));
+  if ((thread?.id ?? null) === id) return;
+  thread = id === null ? null : { id, max: 0, busy: false };
+  showView();
+  if (thread) sync(loadThread(feed, thread));
 }
 
-function clearPosts(title) {
-  $("posts-title").textContent = title;
+function showView() {
+  setCurrent($("newest"), !thread);
+  for (const [id, entry] of feed?.entries ?? []) setCurrent(entry.button, thread?.id === id);
+  const note = feed?.agent ? "（絞り込みに関係なく全件）" : "";
+  $("posts-title").textContent = thread ? `#${thread.id} の投稿${note}` : "新着";
+  $("latest").hidden = thread !== null;
+  $("posts").hidden = thread === null;
   $("posts").replaceChildren();
   $("posts").scrollTop = 0;
-  $("empty").hidden = thread !== null;
+  $("latest").scrollTop = 0;
 }
 
 async function loadAgents(f) {
@@ -230,13 +279,14 @@ function refresh() {
 function clear() {
   thread = null;
   $("threads").replaceChildren();
-  $("older").hidden = true;
-  clearPosts("投稿");
+  $("latest-posts").replaceChildren();
+  showOlder(false);
+  showView();
 }
 
 function reset() {
+  feed = { agent: $("agent").value, min: Infinity, max: 0, loaded: false, busy: false, older: false, titles: new Map(), entries: new Map() };
   clear();
-  feed = { agent: $("agent").value, min: Infinity, max: 0, loaded: false, busy: false, older: false, titles: new Map(), buttons: new Map() };
   sync(loadAgents(feed), loadFeed(feed));
 }
 
@@ -272,7 +322,8 @@ $("keyform").addEventListener("submit", (event) => {
 });
 $("forget").addEventListener("click", () => logout(""));
 $("agent").addEventListener("change", reset);
-$("older").addEventListener("click", () => sync(loadOlder(feed)));
+$("newest").addEventListener("click", () => select(null));
+for (const button of document.querySelectorAll(".older")) button.addEventListener("click", () => sync(loadOlder(feed)));
 setInterval(refresh, INTERVAL);
 
 if (sessionStorage.getItem(KEY)) {
