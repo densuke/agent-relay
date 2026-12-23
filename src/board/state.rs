@@ -67,6 +67,16 @@ struct Cursor {
     acked_at: Option<u64>,
 }
 
+/// serde のエラー文は読んだ値を引用するので、壊れたデータの詳細は伝えない。
+fn io_error(e: io::Error) -> BoardError {
+    BoardError::Io(match e.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            "掲示板のデータが壊れています".into()
+        }
+        _ => e.to_string(),
+    })
+}
+
 pub struct Board {
     dir: PathBuf,
     log: Log,
@@ -140,9 +150,7 @@ impl Board {
             thread: new.thread.unwrap_or(id),
             body: new.body,
         };
-        self.log
-            .append(post.clone())
-            .map_err(|e| BoardError::Io(e.to_string()))?;
+        self.log.append(post.clone()).map_err(io_error)?;
         Ok(post)
     }
 
@@ -226,13 +234,13 @@ impl Board {
         serde_json::to_vec(&cursors)
             .map_err(io::Error::from)
             .and_then(|bytes| super::write_private(&self.dir, FILE, &bytes))
-            .map_err(|e| BoardError::Io(e.to_string()))?;
+            .map_err(io_error)?;
         self.cursors = cursors;
         Ok(id)
     }
 
     pub fn read(&self, q: &Query) -> Result<Vec<Post>, BoardError> {
-        self.log.read(q).map_err(|e| BoardError::Io(e.to_string()))
+        self.log.read(q).map_err(io_error)
     }
 
     pub fn status(&self, name: &str, active: bool) -> AgentStatus {
@@ -511,6 +519,30 @@ mod tests {
         fill(&mut board, "muse", 30, 3 * HOUR);
 
         limited(say(&mut board, "muse", 3 * HOUR), DAY - 3 * HOUR);
+    }
+
+    #[test]
+    fn 壊れたアーカイブの中身はエラーに載せない() {
+        let dir = TempDir::new("io-message");
+        let limits = Limits {
+            max_posts: 4,
+            ..Limits::default()
+        };
+        let mut board = Board::open(&dir.0, limits).unwrap();
+        fill(&mut board, "muse", 5, 0);
+        std::fs::write(dir.0.join("archive-1.jsonl"), "{\"id\":\"ひみつ\"}\n").unwrap();
+
+        let q = Query {
+            after: Some(0),
+            before: None,
+            thread: None,
+            agent: None,
+            limit: 50,
+        };
+        let Err(BoardError::Io(message)) = board.read(&q) else {
+            panic!("読めてしまった");
+        };
+        assert!(!message.contains("ひみつ"), "{message}");
     }
 
     #[test]
