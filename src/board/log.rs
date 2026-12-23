@@ -57,14 +57,22 @@ impl Query {
     }
 }
 
+/// 追記側の状態。
+enum Appender {
+    Ready(File),
+    /// 書き直しに失敗した。次の追記の前にディレクトリを fsync して開き直す
+    Reopen,
+    /// ファイルの末尾が信用できない。再起動まで追記を断る
+    Broken,
+}
+
 pub struct Log {
     dir: PathBuf,
     limits: Limits,
     posts: VecDeque<Post>,
     bytes: usize,
     next_id: u64,
-    /// 追記用。ファイルの末尾が信用できなくなったら None にして、以後の追記を断る
-    file: Option<File>,
+    file: Appender,
 }
 
 impl Log {
@@ -114,7 +122,7 @@ impl Log {
             next_id: posts.back().map_or(1, |p| p.id + 1),
             posts,
             bytes: complete,
-            file: Some(file),
+            file: Appender::Ready(file),
         })
     }
 
@@ -124,15 +132,21 @@ impl Log {
             return Err(invalid(format!("次の id は {} です", self.next_id)));
         }
         let line = line(&post)?;
-        let file = self
-            .file
-            .as_mut()
-            .ok_or_else(|| io::Error::other("ログが壊れたおそれがあるため追記できません"))?;
+        if matches!(self.file, Appender::Reopen) {
+            // rename が永続化していないファイルには、追記の応答を返さない
+            super::sync_dir(&self.dir)?;
+            self.file = Appender::Ready(append_handle(&self.dir.join(FILE))?);
+        }
+        let Appender::Ready(file) = &mut self.file else {
+            return Err(io::Error::other(
+                "ログが壊れたおそれがあるため追記できません",
+            ));
+        };
         let len = file.metadata()?.len();
         if let Err(e) = file.write_all(&line).and_then(|()| file.sync_data()) {
             if let Err(e) = file.set_len(len).and_then(|()| file.sync_data()) {
                 eprintln!("{FILE} を追記前の長さに戻せません: {e}");
-                self.file = None;
+                self.file = Appender::Broken;
             }
             return Err(e);
         }
@@ -167,11 +181,10 @@ impl Log {
         let name = archive_name(self.posts[0].id);
         super::write_private(&self.dir, &name, &old)?;
 
-        let written = super::write_private(&self.dir, FILE, &rest);
-        // 失敗しても rename は済んでいることがあるので、必ず開き直す
-        self.file = None;
-        self.file = Some(append_handle(&self.dir.join(FILE))?);
-        written?;
+        // 失敗しても rename は済んでいることがあるので、今のハンドルは使わない
+        self.file = Appender::Reopen;
+        super::write_private(&self.dir, FILE, &rest)?;
+        self.file = Appender::Ready(append_handle(&self.dir.join(FILE))?);
 
         self.posts.drain(..half);
         self.bytes = rest.len();
@@ -210,10 +223,13 @@ impl Log {
                 Vec::new()
             };
             for (i, &first) in firsts.iter().enumerate() {
+                if q.before.is_some_and(|before| first >= before) {
+                    break;
+                }
                 if firsts.get(i + 1).is_some_and(|&next| next <= wanted) {
                     continue;
                 }
-                for post in self.archived(first)? {
+                for post in self.archived(&firsts, i)? {
                     if found.len() >= q.limit {
                         return Ok(found);
                     }
@@ -243,14 +259,18 @@ impl Log {
             .take(q.limit)
             .cloned()
             .collect();
-        for first in archives(&self.dir)?.into_iter().rev() {
+        let firsts = archives(&self.dir)?;
+        for (i, &first) in firsts.iter().enumerate().rev() {
+            if q.before.is_some_and(|before| first >= before) {
+                continue;
+            }
             let rest = q.limit - found.len();
             if rest == 0 {
                 break;
             }
             // ファイルは古い順なので、条件に合う末尾の rest 件だけを持つ
             let mut tail = VecDeque::new();
-            for post in self.archived(first)? {
+            for post in self.archived(&firsts, i)? {
                 let post = post?;
                 if q.matches(&post) {
                     tail.push_back(post);
@@ -265,14 +285,20 @@ impl Log {
         Ok(found)
     }
 
-    /// アーカイブを1行ずつ読む。保持中の範囲にある投稿は読み飛ばす。
-    fn archived(&self, first: u64) -> io::Result<impl Iterator<Item = io::Result<Post>>> {
+    /// `firsts[i]` のアーカイブを1行ずつ読む。次のアーカイブか保持中の範囲に
+    /// 入ったら打ち切るので、重なりがあっても同じ投稿は一度しか返らない。
+    fn archived(
+        &self,
+        firsts: &[u64],
+        i: usize,
+    ) -> io::Result<impl Iterator<Item = io::Result<Post>>> {
         let oldest = self.oldest_id();
-        let file = File::open(self.dir.join(archive_name(first)))?;
+        let end = firsts.get(i + 1).map_or(oldest, |&next| next.min(oldest));
+        let file = File::open(self.dir.join(archive_name(firsts[i])))?;
         Ok(BufReader::new(file)
             .split(b'\n')
             .map(|line| Ok(serde_json::from_slice::<Post>(&line?)?))
-            .take_while(move |post| post.as_ref().map_or(true, |p| p.id < oldest)))
+            .take_while(move |post| post.as_ref().map_or(true, |p| p.id < end)))
     }
 }
 
@@ -579,6 +605,64 @@ mod tests {
         assert_eq!(ids(&log, after(2)), [3, 4, 5, 6, 7, 8, 9]);
         assert!(log.read(&after(1)).is_err());
         assert!(log.read(&after(0)).is_err());
+    }
+
+    #[test]
+    fn 重なったアーカイブでも一度ずつ昇順で返す() {
+        let dir = TempDir::new("overlap");
+        let all: Vec<Post> = (1..=8).map(post).collect();
+        write(&dir, "archive-1.jsonl", lines(&all[..4]).as_bytes());
+        write(&dir, "archive-3.jsonl", lines(&all[2..6]).as_bytes());
+        write(&dir, "posts.jsonl", lines(&all[6..]).as_bytes());
+
+        let log = open(&dir);
+        assert_eq!(ids(&log, query()), [1, 2, 3, 4, 5, 6, 7, 8]);
+        let after = Query {
+            after: Some(1),
+            ..query()
+        };
+        assert_eq!(ids(&log, after), [2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn before以降のアーカイブは開かない() {
+        let dir = TempDir::new("before");
+        let mut log = small(&dir);
+        fill(&mut log, 9);
+        std::fs::write(dir.file("archive-5.jsonl"), "壊れた行\n").unwrap();
+
+        for after in [None, Some(0)] {
+            let q = Query {
+                after,
+                before: Some(5),
+                ..query()
+            };
+            assert_eq!(ids(&log, q), [1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn 書き直しに失敗しても追記を続けて後で移せる() {
+        let dir = TempDir::new("rewrite-fail");
+        let mut log = small(&dir);
+        // 一時ファイルと同じ名前のディレクトリがあると、書き直しだけが失敗する
+        std::fs::create_dir(dir.file("posts.jsonl.tmp")).unwrap();
+        fill(&mut log, 5);
+        assert!(dir.file("archive-1.jsonl").exists());
+        assert_eq!(log.posts().len(), 5);
+
+        // 開き直せない間は追記を断り、直れば再起動なしで続けられる
+        std::fs::rename(dir.file("posts.jsonl"), dir.file("away")).unwrap();
+        assert!(log.append(post(6)).is_err());
+        std::fs::rename(dir.file("away"), dir.file("posts.jsonl")).unwrap();
+        fill(&mut log, 2);
+
+        std::fs::remove_dir(dir.file("posts.jsonl.tmp")).unwrap();
+        fill(&mut log, 1);
+        assert!(log.oldest_id() > 1);
+        assert_eq!(ids(&log, query()), [1, 2, 3, 4, 5, 6, 7, 8]);
+        drop(log);
+        assert_eq!(ids(&small(&dir), query()), [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]

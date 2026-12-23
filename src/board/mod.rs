@@ -43,8 +43,15 @@ pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()?;
     std::fs::rename(&tmp, dir.join(name))?;
     // rename を確定させてから戻る。呼び出し側は書き込みの順序に頼る
+    sync_dir(dir)
+}
+
+/// ディレクトリの fsync。rename を永続化する。
+fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 
