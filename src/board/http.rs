@@ -95,6 +95,8 @@ async fn dispatch(svc: Arc<Service>, c: Caller, request: Request) -> Result<Resp
                 ));
             }
             let raw = body(request).await?;
+            // 壊れた JSON は他の経路と同じ 400 にする
+            parse(&raw)?;
             run_mcp(svc, c, raw).await
         }
         ("/board/posts" | "/board/unread" | "/board/ack" | "/board/agents" | "/board/mcp", _) => {
@@ -487,6 +489,9 @@ mod tests {
         let (status, body) = call(&app, &f, "muse", "POST", "/board/mcp", notify).await;
         assert_eq!((status, body), (202, json!("")));
 
+        let (status, body) = call(&app, &f, "muse", "POST", "/board/mcp", "{").await;
+        assert_eq!((status, &body["error"]["code"]), (400, &json!("invalid")));
+
         for request in [ping, "{"] {
             let (status, body) = call(&app, &f, "me", "POST", "/board/mcp", request).await;
             assert_eq!(status, 403);
@@ -558,6 +563,11 @@ mod tests {
     async fn panicした処理はjsonの500() {
         let res = blocking(StatusCode::OK, || panic!("テスト")).await;
         assert_eq!(res.status(), 500);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "internal");
     }
 
     #[test]
