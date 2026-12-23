@@ -20,6 +20,9 @@ use crate::mcp::Outcome;
 
 /// リクエスト本文の上限（バイト）。掲示板の経路だけに掛ける。
 const REQUEST_MAX: usize = 64 * 1024;
+/// 監査画面の保護。投稿が万一 HTML として解釈されても、実行も送信もできないようにする。
+const UI_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 /// ログに載せる経路の長さ。
 const LOG_PATH_MAX: usize = 100;
 /// ログに載せる失敗の説明の長さ。
@@ -48,6 +51,20 @@ pub fn router(svc: Arc<Service>, allowed_origins: Arc<Vec<String>>) -> Router {
 async fn handle(State(state): State<BoardState>, request: Request) -> Response {
     if !crate::origin_permitted(request.headers(), &state.allowed_origins) {
         return error(403, "forbidden", "Origin が許可されていません");
+    }
+    // 画面の枠は投稿を含まないので鍵なしで返す。掲示板を開けなくても返して、理由を画面に出させる
+    if let Some((content_type, file)) = ui(request.uri().path()) {
+        if request.method() != Method::GET {
+            return failure(&method_not_allowed());
+        }
+        let headers = [
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_SECURITY_POLICY, UI_CSP),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ];
+        return (headers, file).into_response();
     }
     // メモリ上の照合だけで、ファイルもロックも触らないのでそのまま呼ぶ。
     // 鍵がなくても呼ぶのは、開けなかった掲示板を 503 にするため
@@ -105,14 +122,24 @@ async fn dispatch(svc: Arc<Service>, c: Caller, request: Request) -> Result<Resp
             run_mcp(svc, c, raw).await
         }
         ("/board/posts" | "/board/unread" | "/board/ack" | "/board/agents" | "/board/mcp", _) => {
-            return Err(ApiError::new(
-                405,
-                "method_not_allowed",
-                "このメソッドは使えません",
-            ));
+            return Err(method_not_allowed());
         }
         _ => return Err(ApiError::new(404, "not_found", "その経路はありません")),
     })
+}
+
+/// 監査画面のファイル。バイナリに埋め込む。
+fn ui(path: &str) -> Option<(&'static str, &'static str)> {
+    Some(match path {
+        "/board/ui" => ("text/html; charset=utf-8", include_str!("ui/index.html")),
+        "/board/ui/app.js" => ("text/javascript; charset=utf-8", include_str!("ui/app.js")),
+        "/board/ui/style.css" => ("text/css; charset=utf-8", include_str!("ui/style.css")),
+        _ => return None,
+    })
+}
+
+fn method_not_allowed() -> ApiError {
+    ApiError::new(405, "method_not_allowed", "このメソッドは使えません")
 }
 
 /// `Authorization: Bearer <鍵>` の鍵。無ければ空（どの鍵にも一致しない）。
@@ -602,5 +629,74 @@ mod tests {
     fn ログの説明は1行にして日本語を残す() {
         assert_eq!(one_line("壊れた\r\nデータ\u{1b}"), "壊れたデータ");
         assert_eq!(one_line(&"あ".repeat(500)).chars().count(), 200);
+    }
+
+    const UI_PATHS: [(&str, &str); 3] = [
+        ("/board/ui", "text/html; charset=utf-8"),
+        ("/board/ui/app.js", "text/javascript; charset=utf-8"),
+        ("/board/ui/style.css", "text/css; charset=utf-8"),
+    ];
+
+    #[tokio::test]
+    async fn 画面は鍵なしで開けて保護ヘッダーが付く() {
+        let f = Fixture::new("http-ui");
+        let app = board(&f);
+        for (uri, content_type) in UI_PATHS {
+            let (status, headers, _) = send(&app, "GET", uri, &[], "").await;
+            assert_eq!(status, 200, "{uri}");
+            for (name, value) in [
+                ("content-type", content_type),
+                (
+                    "content-security-policy",
+                    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+                     base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                ),
+                ("x-content-type-options", "nosniff"),
+                ("referrer-policy", "no-referrer"),
+                ("cache-control", "no-cache"),
+            ] {
+                assert_eq!(headers[name], value, "{uri} {name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn 画面もoriginを確かめてget以外は405() {
+        let f = Fixture::new("http-ui-guard");
+        let app = board(&f);
+        for (uri, _) in UI_PATHS {
+            let origin = [("origin", "https://evil.example")];
+            let (status, _, _) = send(&app, "GET", uri, &origin, "").await;
+            assert_eq!(status, 403, "{uri}");
+            let (status, _, _) = send(&app, "POST", uri, &[], "").await;
+            assert_eq!(status, 405, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn 掲示板が壊れていても画面は開ける() {
+        let f = Fixture::new("http-ui-broken");
+        std::fs::write(f.dir.join("keys.json"), "{ 壊れている").unwrap();
+        let app = board(&f);
+        for (uri, _) in UI_PATHS {
+            let (status, _, _) = send(&app, "GET", uri, &[], "").await;
+            assert_eq!(status, 200, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn 画面のスクリプトはhtmlを組み立てない() {
+        let f = Fixture::new("http-ui-script");
+        let (status, _, script) = send(&board(&f), "GET", "/board/ui/app.js", &[], "").await;
+        assert_eq!(status, 200);
+        let script = script.as_str().unwrap();
+        for word in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(!script.contains(word), "{word}");
+        }
     }
 }
