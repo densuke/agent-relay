@@ -3,6 +3,8 @@
 // Task 5（起動への組み込み）で allow を外す
 #[allow(dead_code)]
 pub mod keys;
+#[allow(dead_code)]
+pub mod log;
 
 use std::io::{self, Write};
 use std::path::Path;
