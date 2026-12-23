@@ -19,7 +19,9 @@
 //!   別ホストからは SSH ポートフォワード経由で繋ぐ想定
 //! - `Origin` ヘッダがある場合は検証する（DNS リバインディング対策）
 
+mod board;
 mod bus;
+mod cli;
 mod mcp;
 mod store;
 
@@ -30,7 +32,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
+use board::keys::Keys;
+use board::service::Service;
 use bus::Bus;
+use cli::Command;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use store::Store;
@@ -55,8 +61,62 @@ struct AppState {
     allowed_origins: Arc<Vec<String>>,
 }
 
+/// 掲示板の置き場所。空は未設定とみなす。
+fn board_dir() -> Option<PathBuf> {
+    std::env::var_os("AGENT_RELAY_BOARD_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+}
+
+/// 鍵の発行と失効。サーバーは起動せず、ファイルを書き換えて終える。
+fn board_key(command: Command) -> Result<(), String> {
+    let dir = board_dir().ok_or("AGENT_RELAY_BOARD_DIR を設定してください")?;
+    let dir: &Path = &dir;
+    let mut keys = Keys::load(dir).map_err(|e| format!("鍵を読み込めません: {e}"))?;
+    let key = match command {
+        Command::KeyAdd { name, role } => Some(keys.issue(&name, role, now_secs())?),
+        Command::KeyRevoke { name } => {
+            keys.revoke(&name, now_secs())?;
+            None
+        }
+        Command::Serve | Command::Version | Command::Help => return Ok(()),
+    };
+    // 保存できていない鍵は表示しない
+    keys.save(dir)
+        .map_err(|e| format!("鍵を保存できません: {e}"))?;
+    if let Some(key) = key {
+        println!("{key}");
+    }
+    eprintln!("サーバーの再起動で反映されます");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match cli::parse(&args) {
+        Ok(Command::Serve) => {}
+        Ok(Command::Version) => {
+            println!("agent-relay {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Ok(Command::Help) => {
+            println!("{}", cli::USAGE);
+            return;
+        }
+        Ok(command) => {
+            if let Err(e) = board_key(command) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Err(e) => {
+            eprintln!("{e}\n{}", cli::USAGE);
+            std::process::exit(2);
+        }
+    }
+
     // 既定は localhost のみ。外部公開したい場合だけ明示的に上書きさせる
     let addr = std::env::var("AGENT_RELAY_ADDR").unwrap_or_else(|_| "127.0.0.1:8765".to_string());
 
@@ -102,10 +162,9 @@ async fn main() {
         allowed_origins: Arc::new(allowed_origins),
     };
 
-    let app = Router::new()
-        .route("/mcp", any(mcp_endpoint))
-        .route("/healthz", any(healthz))
-        .with_state(state);
+    // 開けなくても中継は起動する。理由は Service::open が出し、/board は 503 になる
+    let board = board_dir().map(|dir| Arc::new(Service::open(&dir)));
+    let app = build_app(state, board);
 
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
@@ -122,6 +181,19 @@ async fn main() {
     {
         eprintln!("サーバが停止しました: {e}");
         std::process::exit(1);
+    }
+}
+
+/// 経路の組み立て。掲示板が未設定なら `/board` は作らない（404）。
+fn build_app(state: AppState, board: Option<Arc<Service>>) -> Router {
+    let allowed_origins = state.allowed_origins.clone();
+    let app = Router::new()
+        .route("/mcp", any(mcp_endpoint))
+        .route("/healthz", any(healthz))
+        .with_state(state);
+    match board {
+        Some(svc) => app.merge(board::http::router(svc, allowed_origins)),
+        None => app,
     }
 }
 
@@ -170,12 +242,7 @@ async fn mcp_endpoint(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    // DNS リバインディング対策。Origin が付いている場合のみ検証する
-    // （curl や MCP クライアントは付けてこないことが多い）
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        && !is_allowed_origin(origin)
-        && !state.allowed_origins.iter().any(|o| o == origin)
-    {
+    if !origin_permitted(&headers, &state.allowed_origins) {
         return (StatusCode::FORBIDDEN, "Origin が許可されていません").into_response();
     }
 
@@ -226,6 +293,15 @@ async fn mcp_endpoint(
         // 仕様: notification / response には 202 を返し body は空にする
         mcp::Outcome::Accepted => StatusCode::ACCEPTED.into_response(),
     }
+}
+
+/// DNS リバインディング対策。Origin が付いている場合のみ検証する
+/// （curl や MCP クライアントは付けてこないことが多い）。
+fn origin_permitted(headers: &HeaderMap, allowed: &[String]) -> bool {
+    headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|origin| is_allowed_origin(origin) || allowed.iter().any(|o| o == origin))
 }
 
 /// ローカル由来の Origin だけを許す。
