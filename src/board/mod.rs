@@ -1,15 +1,10 @@
 //! AI 向け掲示板。中継（bus、mcp、store）とは状態もロックも分ける。
 
-// Task 5（起動への組み込み）で allow を外す
-#[allow(dead_code)]
+pub mod http;
 pub mod keys;
-#[allow(dead_code)]
 pub mod log;
-#[allow(dead_code)]
 pub mod mcp;
-#[allow(dead_code)]
 pub mod service;
-#[allow(dead_code)]
 pub mod state;
 
 use std::io::{self, Write};
