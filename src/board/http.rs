@@ -1,6 +1,7 @@
 //! `/board` の経路、認証、エラー応答。操作は `Service` に任せる。
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::Arc;
 
 use axum::{
@@ -21,6 +22,8 @@ use crate::mcp::Outcome;
 const REQUEST_MAX: usize = 64 * 1024;
 /// ログに載せる経路の長さ。
 const LOG_PATH_MAX: usize = 100;
+/// ログに載せる失敗の説明の長さ。
+const LOG_MESSAGE_MAX: usize = 200;
 
 #[derive(Clone)]
 struct BoardState {
@@ -52,7 +55,9 @@ async fn handle(State(state): State<BoardState>, request: Request) -> Response {
         Ok(caller) => caller,
         Err(e) => {
             if e.status == 401 {
-                eprintln!("掲示板の認証に失敗: {}", printable(request.uri().path()));
+                // eprintln! は stderr が壊れていると panic し、リリースビルドは abort する
+                let path = printable(request.uri().path());
+                let _ = writeln!(std::io::stderr(), "掲示板の認証に失敗: {path}");
             }
             return failure(&e);
         }
@@ -181,6 +186,14 @@ fn reply(status: StatusCode, json: String) -> Response {
 
 fn failure(e: &ApiError) -> Response {
     let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if e.status == 500 {
+        let message = one_line(&e.message);
+        let _ = writeln!(
+            std::io::stderr(),
+            "掲示板の処理に失敗: {} {message}",
+            e.code
+        );
+    }
     let mut response = reply(status, e.to_json().to_string());
     if let Some(seconds) = e.retry_after {
         response
@@ -203,6 +216,15 @@ fn printable(path: &str) -> String {
     path.chars()
         .filter(char::is_ascii_graphic)
         .take(LOG_PATH_MAX)
+        .collect()
+}
+
+/// ログを1行に保つため、制御文字を落として切り詰める。日本語は残す。
+fn one_line(message: &str) -> String {
+    message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(LOG_MESSAGE_MAX)
         .collect()
 }
 
@@ -574,5 +596,11 @@ mod tests {
     fn ログの経路から制御文字を落とし長さを切る() {
         assert_eq!(printable("/board/a\nb\u{1b}c 日"), "/board/abc");
         assert_eq!(printable(&"a".repeat(500)).len(), 100);
+    }
+
+    #[test]
+    fn ログの説明は1行にして日本語を残す() {
+        assert_eq!(one_line("壊れた\r\nデータ\u{1b}"), "壊れたデータ");
+        assert_eq!(one_line(&"あ".repeat(500)).chars().count(), 200);
     }
 }

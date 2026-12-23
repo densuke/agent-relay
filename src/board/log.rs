@@ -146,7 +146,7 @@ impl Log {
         let len = file.metadata()?.len();
         if let Err(e) = file.write_all(&line).and_then(|()| file.sync_data()) {
             if let Err(e) = file.set_len(len).and_then(|()| file.sync_data()) {
-                eprintln!("{FILE} を追記前の長さに戻せません: {e}");
+                let _ = writeln!(io::stderr(), "{FILE} を追記前の長さに戻せません: {e}");
                 self.file = Appender::Broken;
             }
             return Err(e);
@@ -159,7 +159,7 @@ impl Log {
             && let Err(e) = self.rotate()
         {
             // 投稿は保存できている。次の追記でやり直す
-            eprintln!("古い投稿をアーカイブへ移せません: {e}");
+            let _ = writeln!(io::stderr(), "古い投稿をアーカイブへ移せません: {e}");
         }
         Ok(())
     }
