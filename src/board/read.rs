@@ -351,6 +351,10 @@ mod tests {
                 assert_eq!((exact.0.len(), exact.1), (9, false));
                 assert!(page_of(&log, query(after, before, 8), PAGE_BYTES).1);
             }
+            // 保持中の分でちょうど埋まっても、控えに古い投稿があれば続きあり
+            let retained = log.posts().len();
+            let newest = page_of(&log, query(None, None, retained), PAGE_BYTES);
+            assert_eq!(newest.1, retained < 9, "{name}");
         }
     }
 }
