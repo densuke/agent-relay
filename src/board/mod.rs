@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// 掲示板のファイルを置き換える。ディレクトリは 0700、ファイルは 0600。
 ///
-/// 一時ファイルに書いて fsync してから rename する。途中で落ちても壊れた
+/// 一時ファイルに書いて fsync してから rename し、ディレクトリも fsync する。途中で落ちても壊れた
 /// ファイルを掴まない。掲示板のファイルはすべてこれで書き直す。
 pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
@@ -23,6 +23,12 @@ pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
         options.mode(0o600);
     }
     builder.create(dir)?;
+    // 既にあるディレクトリは mode が効かないので、改めて 0700 にする
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
 
     let tmp = dir.join(format!("{name}.tmp"));
     // 前回の残りがあると権限を引き継いでしまうので、作り直す
@@ -33,5 +39,29 @@ pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut file = options.open(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    std::fs::rename(&tmp, dir.join(name))
+    std::fs::rename(&tmp, dir.join(name))?;
+    // rename を確定させてから戻る。呼び出し側は書き込みの順序に頼る
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn 既存のディレクトリも0700にする() {
+        let dir = std::env::temp_dir().join(format!("agent-relay-board-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        write_private(&dir, "a.json", b"{}").unwrap();
+
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o700);
+    }
 }
