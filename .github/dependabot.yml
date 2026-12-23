@@ -9,6 +9,11 @@ updates:
       # パッチ・マイナー更新はまとめて 1 本の PR にする
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # 3.6.0 から rustls の暗号処理が aws-lc-rs になり、release.yml の
+      # aarch64-unknown-linux-musl のリンクに失敗する (通常の CI では検出できない)
+      - dependency-name: ureq
+        versions: [">=3.6.0"]
 
   - package-ecosystem: github-actions
     directory: /
