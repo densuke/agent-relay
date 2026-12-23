@@ -11,6 +11,8 @@ use super::state::{Board, BoardError, NewPost};
 
 const LIMIT_DEFAULT: u64 = 50;
 const LIMIT_MAX: u64 = 200;
+/// ログに載せる失敗の説明の長さ。
+const LOG_MESSAGE_MAX: usize = 200;
 
 #[derive(Debug, PartialEq)]
 pub struct ApiError {
@@ -27,6 +29,14 @@ impl ApiError {
             code,
             message: message.into(),
             retry_after: None,
+        }
+    }
+
+    /// サーバー側の失敗（500 番台）をログに残す。HTTP と MCP が、応答を作るときに1回だけ呼ぶ。
+    pub(super) fn log_server_error(&self) {
+        if self.status >= 500 {
+            let message = one_line(&self.message);
+            log_line!("掲示板の処理に失敗: {} {message}", self.code);
         }
     }
 
@@ -160,6 +170,15 @@ impl Service {
             .collect();
         Ok(json!({ "agents": agents }))
     }
+}
+
+/// ログを1行に保つため、制御文字を落として切り詰める。日本語は残す。
+fn one_line(message: &str) -> String {
+    message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(LOG_MESSAGE_MAX)
+        .collect()
 }
 
 /// 毒されたロックでも掲示板は止めない。状態は保存に成功してから差し替えている。
@@ -434,5 +453,11 @@ pub(crate) mod tests {
         assert_eq!(status(f.svc.ack(&muse, &json!({}), 0)), invalid);
         assert_eq!(status(f.svc.read(&muse, &json!({"agent": 1}))), invalid);
         assert_eq!(status(f.svc.read(&muse, &json!("x"))), invalid);
+    }
+
+    #[test]
+    fn ログの説明は1行にして日本語を残す() {
+        assert_eq!(one_line("壊れた\r\nデータ\u{1b}"), "壊れたデータ");
+        assert_eq!(one_line(&"あ".repeat(500)).chars().count(), 200);
     }
 }

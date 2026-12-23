@@ -71,6 +71,9 @@ fn call_tool(svc: &Service, c: &Caller, params: &Value, now: u64) -> Result<Valu
         "board_read" => svc.read(c, args),
         other => return Err(format!("未知のツール: {other}")),
     };
+    if let Err(e) = &result {
+        e.log_server_error();
+    }
     let is_error = result.is_err();
     let text = result.unwrap_or_else(|e| e.to_json()).to_string();
     Ok(json!({ "content": [ { "type": "text", "text": text } ], "isError": is_error }))
@@ -179,5 +182,22 @@ mod tests {
         let f = Fixture::new("mcp-notify");
         let raw = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
         assert_eq!(handle(&f.svc, &f.caller("muse"), raw, 0), Outcome::Accepted);
+    }
+
+    #[test]
+    fn 保存の失敗はログに1回だけ残す() {
+        let f = Fixture::new("mcp-storage-log");
+        call(&f, "duet", "board_post", json!({ "body": "x" }));
+        // 一時ファイルの場所をディレクトリで塞いで、書き込みを失敗させる
+        std::fs::create_dir(f.dir.join("cursors.json.tmp")).unwrap();
+        crate::board::LOGGED.take();
+        let v = call(&f, "muse", "board_ack", json!({ "id": 1 }));
+        assert_eq!(body(&v)["error"]["code"], "storage", "{v}");
+        let lines = crate::board::LOGGED.take();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("掲示板の処理に失敗: storage "),
+            "{lines:?}"
+        );
     }
 }

@@ -1,5 +1,27 @@
 //! AI 向け掲示板。中継（bus、mcp、store）とは状態もロックも分ける。
 
+/// 要求の処理中に書くログ。`eprintln!` は stderr が壊れていると panic し、リリースビルドは abort する。
+#[cfg(not(test))]
+macro_rules! log_line {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+/// テストではハーネスに捕まる形で出し、確かめられるように控える。
+#[cfg(test)]
+macro_rules! log_line {
+    ($($arg:tt)*) => {{
+        let line = format!($($arg)*);
+        eprintln!("{line}");
+        crate::board::LOGGED.with_borrow_mut(|lines| lines.push(line));
+    }};
+}
+#[cfg(test)]
+thread_local! {
+    static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub mod http;
 pub mod keys;
 pub mod log;
