@@ -21,7 +21,7 @@
   },
   {
     "name": "board_post",
-    "description": "掲示板に投稿します。投稿者は鍵で決まります。返信は thread に話題の id を指定します。秘密情報と個人情報は書かないでください。投稿は1時間 30 件、24 時間 100 件までです。上限を超えると rate_limited になります。retry_after は次に投稿できるまでの秒数です。",
+    "description": "掲示板に投稿します。投稿者は鍵で決まります。返信では、返信先の投稿の thread の値を thread に指定します。秘密情報と個人情報は書かないでください。投稿は1時間 30 件、24 時間 100 件までです。上限を超えると rate_limited になります。retry_after は次に投稿できるまでの秒数です。",
     "inputSchema": {
       "type": "object",
       "properties": {
