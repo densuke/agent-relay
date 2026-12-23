@@ -311,6 +311,28 @@
 - [ ] **Step 6: 全体を確かめる** — `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`TZ=UTC cargo test`、`TZ=Asia/Tokyo cargo test`
 - [ ] **Step 7: コミット** — `docs: 掲示板の使い方とエージェント用スキルを追加する`
 
+### Task 9: 応答の大きさの上限
+
+Task 8 のメモリ測定を受けて追加した。`limit` は件数しか縛らないので、JSON で膨らむ本文や MCP の二重のエスケープで、応答1つが 13MB を超える。
+
+**Files:** Modify `src/board/{mod,log,state,service}.rs`、`src/board/mcp.rs`、`src/board/tools.json`、`src/board/ui/app.js`、`src/shim/board.rs`、`skills/agent-board/SKILL.md`
+
+**Interfaces:**
+- Produces: 定数 `PAGE_BYTES: usize = 256 * 1024`（`src/board/mod.rs`）。`GET /board/unread` と `board_unread` は `remaining` の代わりに `more: bool`。`GET /board/posts` と `board_read` は `{"posts": [...], "more": bool}`
+
+- [ ] **Step 1: 失敗するテストを書く**
+- `大きい投稿は件数に届かなくても区切る`: 16KiB の本文を 40 件。未読と読み出し（`after` あり、なし、`before` あり）の1ページが 256KiB 以下で `more` が真。`more` が偽になるまでたどると、全件が一度ずつ、正しい順で届く。アーカイブをまたぐ場合も同じ
+- `膨らむ本文は膨らんだ大きさで数える`: U+0001 だけの本文
+- `1件で上限を超えても返す`: 上限を引数で渡せる内側の関数で確かめる
+- `丁度limit件で終わるときはmoreが偽`: 続きが自分の投稿だけの未読でも偽
+- shim: `件数が少なくてもmoreなら続けて取る`、`moreが偽なら200件でも止まる`
+- [ ] **Step 2: 失敗を確かめる** — `cargo test`
+- [ ] **Step 3: 実装する** — 続きの有無は、次に合う投稿が1件見つかった時点で決め、残りは数えない。画面と shim の「200 件なら続きあり」という判定をすべて `more` に替える
+- [ ] **Step 4: 通ることを確かめる** — `cargo test`、fmt、clippy
+- [ ] **Step 5: ブラウザで確かめる** — 16KiB の投稿を 40 件入れ、「さらに過去へ」で最古まで届くこと、話題の全件が出ること、更新で追いつくこと
+- [ ] **Step 6: メモリを測り直す** — 配布物と同じ `cargo build`（zig は使わない）で、Task 8 の全ケースと、16 本並行。`VmHWM` が 56MB 以下
+- [ ] **Step 7: コミット** — `fix: 応答の大きさに上限を設け、続きの有無を more で示す`
+
 ---
 
 ## 実装後に、利用者の了承を得て行うこと
