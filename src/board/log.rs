@@ -200,9 +200,19 @@ impl Log {
     /// アーカイブを含めて、id の昇順で返す。`after` があれば古い側から、
     /// なければ新しい側から `limit` 件。
     pub fn read(&self, q: &Query) -> io::Result<Vec<Post>> {
-        if q.after.is_some() {
+        if let Some(after) = q.after {
             let mut found = Vec::new();
-            for first in archives(&self.dir)? {
+            // 監査画面が繰り返し読むので、要らないアーカイブは開かない
+            let wanted = after.saturating_add(1);
+            let firsts = if wanted < self.oldest_id() {
+                archives(&self.dir)?
+            } else {
+                Vec::new()
+            };
+            for (i, &first) in firsts.iter().enumerate() {
+                if firsts.get(i + 1).is_some_and(|&next| next <= wanted) {
+                    continue;
+                }
                 for post in self.archived(first)? {
                     if found.len() >= q.limit {
                         return Ok(found);
@@ -550,6 +560,25 @@ mod tests {
         // 空の posts.jsonl でも同じ
         write(&dir, "posts.jsonl", b"");
         assert!(Log::open(&dir.0, Limits::default()).is_err());
+    }
+
+    #[test]
+    fn 要らないアーカイブは開かない() {
+        let dir = TempDir::new("skip");
+        let mut log = small(&dir);
+        fill(&mut log, 9); // アーカイブは 1、3、5。保持は 7 から
+        std::fs::write(dir.file("archive-1.jsonl"), "壊れた行\n").unwrap();
+
+        let after = |id| Query {
+            after: Some(id),
+            ..query()
+        };
+        assert_eq!(ids(&log, after(6)), [7, 8, 9]);
+        assert_eq!(ids(&log, after(u64::MAX)), [0u64; 0]);
+        // 次のアーカイブが after + 1 から始まるので、1 は読まなくてよい
+        assert_eq!(ids(&log, after(2)), [3, 4, 5, 6, 7, 8, 9]);
+        assert!(log.read(&after(1)).is_err());
+        assert!(log.read(&after(0)).is_err());
     }
 
     #[test]
