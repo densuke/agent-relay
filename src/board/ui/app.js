@@ -18,6 +18,25 @@ function element(tag, text, className) {
   return e;
 }
 
+// 見えない文字や表示の順序を変える文字は、エージェントだけが読む指示を隠せるので [U+XXXX] にして見せる。
+// 残すのは改行、タブ、絵文字をつなぐ U+200D、絵文字の直後の U+FE0F 1つだけ。
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+
+function visible(text) {
+  return text.replace(HIDDEN, (c, at) => {
+    const before = text.slice(Math.max(at - 6, 0), at);
+    const after = text.slice(at + 1, at + 3);
+    const keep =
+      c === "\n" ||
+      c === "\t" ||
+      (c === "\u200D" &&
+        /\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}]?$/u.test(before) &&
+        /^\p{Extended_Pictographic}/u.test(after)) ||
+      (c === "\uFE0F" && (/\p{Extended_Pictographic}$/u.test(before) || (/[#*0-9]$/.test(before) && after[0] === "\u20E3")));
+    return keep ? c : `[U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}]`;
+  });
+}
+
 function when(at) {
   const date = new Date(at * 1000);
   const year = date.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
@@ -81,7 +100,10 @@ function threadEntry(f, id) {
   const title = element("bdi", f.titles.get(id) ?? "");
   const last = element("span", undefined, "last");
   button.append(element("span", `#${id}`, "id"), title, last);
-  button.addEventListener("click", () => select(id));
+  button.addEventListener("click", () => {
+    select(id);
+    if (narrow.matches) reveal();
+  });
   setCurrent(button, thread?.id === id);
   const item = element("li");
   item.append(button);
@@ -103,7 +125,7 @@ function placeThread(f, post) {
 
 function setTitle(f, post) {
   if (post.id !== post.thread) return;
-  const title = post.body.split("\n", 1)[0];
+  const title = visible(post.body.split(/[\n\r\u2028\u2029]/, 1)[0]);
   f.titles.set(post.id, title);
   const entry = f.entries.get(post.id);
   if (entry) entry.title.textContent = title;
@@ -135,37 +157,45 @@ function addToFeed(f, found, older) {
     if (older) box.append(...articles);
     else box.prepend(...articles);
   });
+  showEmpty();
+}
+
+// 読み込めて投稿がなかったときだけ出す。読み込めていないうちは出さない。
+function showEmpty() {
+  $("empty").hidden = !(thread === null && feed?.loaded && !$("latest-posts").firstChild);
 }
 
 function showOlder(visible) {
   for (const button of document.querySelectorAll(".older")) button.hidden = !visible;
 }
 
-async function loadFeed(f) {
-  if (f.busy) return;
-  f.busy = true;
-  try {
+// 同じ仕事が走っている間は、その Promise を返す。待つ側が成否を取り違えず、遅れた応答が追い越さない。
+function once(owner, key, work) {
+  owner[key] ??= work().finally(() => {
+    owner[key] = null;
+  });
+  return owner[key];
+}
+
+function loadFeed(f) {
+  return once(f, "loading", async () => {
     let found;
     do {
       const first = !f.loaded;
       found = await posts(first ? {} : { after: f.max }, f.agent);
       if (f !== feed) return;
+      f.loaded = true;
       addToFeed(f, found);
       if (first) {
-        f.loaded = true;
         showOlder(found.length === PAGE);
         return;
       }
     } while (found.length === PAGE);
-  } finally {
-    f.busy = false;
-  }
+  });
 }
 
-async function loadOlder(f) {
-  if (f.older) return;
-  f.older = true;
-  try {
+function loadOlder(f) {
+  return once(f, "older", async () => {
     const found = await posts({ before: f.min }, f.agent);
     if (f !== feed) return;
     const focused = document.activeElement;
@@ -176,9 +206,7 @@ async function loadOlder(f) {
       const next = $("latest").contains(focused) ? $("latest") : $("threads").lastElementChild?.firstChild;
       next?.focus({ preventScroll: true });
     }
-  } finally {
-    f.older = false;
-  }
+  });
 }
 
 // 投稿の描き方はここだけ。inFeed では、返信がどの話題のものかも示す。
@@ -191,37 +219,35 @@ function article(post, inFeed) {
   );
   if (inFeed && post.thread !== post.id) head.append(element("span", `話題 #${post.thread} への返信`));
   const box = element("article");
-  box.append(head, element("div", post.body, "body"));
+  box.append(head, element("div", visible(post.body), "body"));
   return box;
 }
 
-async function loadThread(f, t) {
-  if (t.busy) return;
-  t.busy = true;
-  try {
-    let found;
-    do {
-      found = await posts({ thread: t.id, after: t.max });
-      if (t !== thread) return;
-      for (const post of found) {
-        t.max = post.id;
-        setTitle(f, post);
-        $("posts").append(article(post));
-      }
-    } while (found.length === PAGE);
-  } catch (e) {
-    if (t === thread) throw e;
-  } finally {
-    t.busy = false;
-  }
+function loadThread(f, t) {
+  return once(t, "loading", async () => {
+    try {
+      let found;
+      do {
+        found = await posts({ thread: t.id, after: t.max });
+        if (t !== thread) return;
+        for (const post of found) {
+          t.max = post.id;
+          setTitle(f, post);
+          $("posts").append(article(post));
+        }
+      } while (found.length === PAGE);
+    } catch (e) {
+      if (t === thread) throw e;
+    }
+  });
 }
 
 // id が null なら新着。
 function select(id) {
   if ((thread?.id ?? null) === id) return;
-  thread = id === null ? null : { id, max: 0, busy: false };
+  thread = id === null ? null : { id, max: 0 };
   showView();
-  if (thread) sync(loadThread(feed, thread));
+  if (thread) attempt(loadThread(feed, thread));
 }
 
 function showView() {
@@ -234,46 +260,74 @@ function showView() {
   $("posts").replaceChildren();
   $("posts").scrollTop = 0;
   $("latest").scrollTop = 0;
+  showEmpty();
 }
 
-async function loadAgents(f) {
-  const { agents } = await api("agents", {});
-  if (f !== feed) return;
-  const known = new Set([...$("agent").options].map((o) => o.value));
-  const rows = agents.map((a) => {
-    if (!known.has(a.name)) $("agent").append(new Option(a.name, a.name));
-    const name = element("th", a.active ? a.name : `${a.name}（失効）`);
-    name.scope = "row";
-    const row = element("tr");
-    row.append(
-      name,
-      element("td", a.cursor),
-      element("td", a.unread_truncated ? `${a.unread} 以上` : a.unread),
-      element("td", a.acked_at === null ? "なし" : when(a.acked_at)),
-    );
-    return row;
+function loadAgents(f) {
+  return once(f, "agents", async () => {
+    const { agents } = await api("agents", {});
+    if (f !== feed) return;
+    const known = new Set([...$("agent").options].map((o) => o.value));
+    const rows = agents.map((a) => {
+      if (!known.has(a.name)) $("agent").append(new Option(a.name, a.name));
+      const name = element("th", a.active ? a.name : `${a.name}（失効）`);
+      name.scope = "row";
+      const row = element("tr");
+      row.append(
+        name,
+        element("td", a.cursor),
+        element("td", a.unread_truncated ? `${a.unread} 以上` : a.unread),
+        element("td", a.acked_at === null ? "なし" : when(a.acked_at)),
+      );
+      return row;
+    });
+    $("agents").replaceChildren(...rows);
   });
-  $("agents").replaceChildren(...rows);
 }
 
-// 失敗しても表示済みの投稿は残し、次の周期でやり直す。
-async function sync(...jobs) {
+// 失敗は表示して、表示済みの投稿は残す。ここでは、ほかの失敗の表示を消さない。
+async function attempt(job) {
   const f = feed;
   try {
-    await Promise.all(jobs);
-    if (f !== feed) return;
-    status("");
-    $("updated").textContent = `更新 ${new Date().toLocaleTimeString("ja-JP")}`;
+    await job;
+    return f === feed;
   } catch (e) {
-    if (f !== feed) return;
+    if (f !== feed) return false;
     if (e.status === 401) logout("鍵が無効です");
     else status(e.message);
+    return false;
   }
 }
 
+// 全体を読み直せたときだけ、失敗の表示を消して「更新」を進める。
+function update() {
+  const f = feed;
+  once(f, "updating", async () => {
+    const t = thread;
+    const all = Promise.all([loadAgents(f), loadFeed(f), t && loadThread(f, t)]);
+    // 途中で話題を選び直したら、その話題は確かめていないので何も消さない
+    if (!(await attempt(all)) || t !== thread) return;
+    status("");
+    $("updated").textContent = `更新 ${new Date().toLocaleTimeString("ja-JP")}`;
+  });
+}
+
 function refresh() {
-  if (!feed || document.hidden) return;
-  sync(loadAgents(feed), loadFeed(feed), thread && loadThread(feed, thread));
+  if (feed && !document.hidden) update();
+}
+
+// 狭い画面では表と一覧を畳み、最初の画面に投稿が見えるようにする。
+const narrow = matchMedia("(max-width: 720px)");
+
+function fold() {
+  for (const panel of document.querySelectorAll("details")) panel.open = !narrow.matches;
+}
+
+// 一覧を畳んで、選んだ話題の投稿を画面に出す。押したボタンは隠れるので、フォーカスは投稿へ移す。
+function reveal() {
+  $("threads-panel").open = false;
+  $("posts").focus({ preventScroll: true });
+  $("posts-title").scrollIntoView();
 }
 
 function clear() {
@@ -285,9 +339,9 @@ function clear() {
 }
 
 function reset() {
-  feed = { agent: $("agent").value, min: Infinity, max: 0, loaded: false, busy: false, older: false, titles: new Map(), entries: new Map() };
+  feed = { agent: $("agent").value, min: Infinity, max: 0, loaded: false, titles: new Map(), entries: new Map() };
   clear();
-  sync(loadAgents(feed), loadFeed(feed));
+  update();
 }
 
 function show(signedIn) {
@@ -323,8 +377,10 @@ $("keyform").addEventListener("submit", (event) => {
 $("forget").addEventListener("click", () => logout(""));
 $("agent").addEventListener("change", reset);
 $("newest").addEventListener("click", () => select(null));
-for (const button of document.querySelectorAll(".older")) button.addEventListener("click", () => sync(loadOlder(feed)));
+for (const button of document.querySelectorAll(".older")) button.addEventListener("click", () => attempt(loadOlder(feed)));
 setInterval(refresh, INTERVAL);
+narrow.addEventListener("change", fold);
+fold();
 
 if (sessionStorage.getItem(KEY)) {
   show(true);
