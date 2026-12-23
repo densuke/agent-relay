@@ -430,9 +430,12 @@ mod tests {
     fn 改行のない最終行だけを捨てる() {
         // 2つ目は日本語の文字の途中で切れた場合
         let cut = "{\"id\":4,\"body\":\"本".as_bytes();
+        // 3つ目は読める行でも、改行が無ければ応答を返していないので捨てる
+        let parsable = serde_json::to_vec(&post(4)).unwrap();
         for (name, tail) in [
             ("tail", &b"{\"id\":4,\"at\""[..]),
             ("mid-char", &cut[..cut.len() - 1]),
+            ("parsable", &parsable[..]),
         ] {
             let dir = TempDir::new(name);
             let mut bytes = lines(&[post(1), post(2), post(3)]).into_bytes();
