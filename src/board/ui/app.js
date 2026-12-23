@@ -19,7 +19,7 @@ function element(tag, text, className) {
 }
 
 // 見えない文字や表示の順序を変える文字は、エージェントだけが読む指示を隠せるので [U+XXXX] にして見せる。
-// 残すのは改行、タブ、絵文字をつなぐ U+200D、絵文字の直後の U+FE0F 1つだけ。
+// 残すのは改行（直前の CR も）、タブ、絵文字をつなぐ U+200D、絵文字の直後の U+FE0F 1つだけ。
 const HIDDEN = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 
 function visible(text) {
@@ -29,6 +29,7 @@ function visible(text) {
     const keep =
       c === "\n" ||
       c === "\t" ||
+      (c === "\r" && after[0] === "\n") ||
       (c === "\u200D" &&
         /\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}]?$/u.test(before) &&
         /^\p{Extended_Pictographic}/u.test(after)) ||
@@ -145,9 +146,12 @@ function addToFeed(f, found, older) {
   const staying = new Set($("threads").children);
   for (const id of moved.keys()) staying.delete(f.entries.get(id)?.item);
   const focused = document.activeElement;
-  keepPlace($("threadbox"), [...staying], () => {
+  const place = () => {
     for (const post of moved.values()) placeThread(f, post);
-  });
+  };
+  // 畳んだ一覧の中身も位置を返すので、合わせようとするとページが動いてしまう
+  if ($("threads-panel").open) keepPlace($("threadbox"), [...staying], place);
+  else place();
   // 要素を移すとフォーカスが外れるので戻す
   if (focused !== document.activeElement) focused.focus({ preventScroll: true });
 
