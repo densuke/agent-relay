@@ -38,8 +38,10 @@ pub struct Unread {
     pub cursor: u64,
     pub latest_id: u64,
     pub oldest_id: u64,
-    /// `posts` に載せきれなかった未読の件数
+    /// `posts` に載せきれなかった未読の件数。保持中の投稿だけを数える
     pub remaining: usize,
+    /// 既読位置がアーカイブの範囲にあり、`posts` の前に欠けがある
+    pub unread_truncated: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -77,6 +79,15 @@ fn io_error(e: io::Error) -> BoardError {
     })
 }
 
+/// 開けない理由は標準エラーに出るので、ファイル名と種類だけにする。
+fn open_error(file: &str, e: io::Error) -> io::Error {
+    let reason = match e.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => "データが壊れています".into(),
+        _ => e.to_string(),
+    };
+    io::Error::new(e.kind(), format!("{file}: {reason}"))
+}
+
 pub struct Board {
     dir: PathBuf,
     log: Log,
@@ -87,11 +98,12 @@ impl Board {
     /// 既読位置が壊れているか、最新の投稿より先を指していれば開かない。
     /// 続行すると、そのエージェントが以後の投稿を見落とす。
     pub fn open(dir: &Path, limits: Limits) -> io::Result<Board> {
-        let log = Log::open(dir, limits)?;
+        // アーカイブの不整合もここで失敗するが、起点は posts.jsonl
+        let log = Log::open(dir, limits).map_err(|e| open_error("posts.jsonl", e))?;
         let cursors: BTreeMap<String, Cursor> = match std::fs::read(dir.join(FILE)) {
-            Ok(text) => serde_json::from_slice(&text)?,
+            Ok(text) => serde_json::from_slice(&text).map_err(|e| open_error(FILE, e.into()))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(e),
+            Err(e) => return Err(open_error(FILE, e)),
         };
         if cursors.values().any(|c| c.cursor > log.latest_id()) {
             return Err(io::Error::new(
@@ -194,6 +206,10 @@ impl Board {
         self.cursors.get(agent).copied().unwrap_or_default()
     }
 
+    fn truncated(&self, cursor: u64) -> bool {
+        cursor + 1 < self.log.oldest_id()
+    }
+
     pub fn unread(&self, agent: &str, after: u64, limit: usize) -> Unread {
         let cursor = self.cursor(agent).cursor;
         let mut found = self.others(agent, cursor.max(after));
@@ -211,6 +227,7 @@ impl Board {
             latest_id: self.log.latest_id(),
             oldest_id: self.log.oldest_id(),
             remaining: found.count(),
+            unread_truncated: self.truncated(cursor),
         }
     }
 
@@ -249,7 +266,7 @@ impl Board {
             name: name.into(),
             cursor,
             unread: self.others(name, cursor).count(),
-            unread_truncated: cursor + 1 < self.log.oldest_id(),
+            unread_truncated: self.truncated(cursor),
             acked_at,
             active,
         }
@@ -543,6 +560,56 @@ mod tests {
             panic!("読めてしまった");
         };
         assert!(!message.contains("ひみつ"), "{message}");
+    }
+
+    #[test]
+    fn 既読位置がアーカイブの範囲なら未読の欠けを知らせる() {
+        let dir = TempDir::new("truncated");
+        let limits = Limits {
+            max_posts: 4,
+            ..Limits::default()
+        };
+        let mut board = Board::open(&dir.0, limits).unwrap();
+        fill(&mut board, "muse", 1, 0);
+        board.ack("duet", 1, 0).unwrap();
+        fill(&mut board, "muse", 4, 0);
+
+        // 1,2 はアーカイブ済み。既読位置 1 では 2 が欠ける
+        let unread = board.unread("duet", 0, 2);
+        assert_eq!((unread.cursor, unread.oldest_id), (1, 3));
+        assert_eq!((ids(&unread), unread.remaining), (vec![3, 4], 1));
+        assert!(unread.unread_truncated);
+        board.ack("duet", 2, 0).unwrap();
+        assert!(!board.unread("duet", 0, 2).unread_truncated);
+    }
+
+    #[test]
+    fn 保存に失敗したら既読位置は変わらない() {
+        let dir = TempDir::new("save-failed");
+        let mut board = open(&dir);
+        fill(&mut board, "muse", 2, 0);
+        std::fs::create_dir(dir.0.join("cursors.json.tmp")).unwrap();
+        let before = serde_json::to_value(board.unread("duet", 0, 50)).unwrap();
+
+        assert!(matches!(board.ack("duet", 2, 10), Err(BoardError::Io(_))));
+        let after = serde_json::to_value(board.unread("duet", 0, 50)).unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn 開けないときのエラーに保存した値を載せない() {
+        for file in ["posts.jsonl", FILE] {
+            let dir = TempDir::new("open-message");
+            fill(&mut open(&dir), "muse", 1, 0);
+            std::fs::write(dir.0.join(file), "\"ひみつ\"\n").unwrap();
+
+            let Err(e) = Board::open(&dir.0, Limits::default()) else {
+                panic!("開けてしまった");
+            };
+            let message = e.to_string();
+            assert!(!message.contains("ひみつ"), "{message}");
+            assert!(message.contains(file), "{message}");
+        }
     }
 
     #[test]
