@@ -6,6 +6,10 @@ pub mod keys;
 #[allow(dead_code)]
 pub mod log;
 #[allow(dead_code)]
+pub mod mcp;
+#[allow(dead_code)]
+pub mod service;
+#[allow(dead_code)]
 pub mod state;
 
 use std::io::{self, Write};

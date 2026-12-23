@@ -238,11 +238,11 @@ fn str_arg(args: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("引数 {key} がありません"))
 }
 
-fn result_response(id: Value, result: Value) -> String {
+pub(crate) fn result_response(id: Value, result: Value) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
 }
 
-fn error_response(id: Value, code: i32, message: &str) -> String {
+pub(crate) fn error_response(id: Value, code: i32, message: &str) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }).to_string()
 }
 
