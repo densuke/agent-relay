@@ -19,7 +19,9 @@
 //!   別ホストからは SSH ポートフォワード経由で繋ぐ想定
 //! - `Origin` ヘッダがある場合は検証する（DNS リバインディング対策）
 
+mod board;
 mod bus;
+mod cli;
 mod mcp;
 mod store;
 
@@ -30,7 +32,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
+use board::keys::Keys;
 use bus::Bus;
+use cli::Command;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use store::Store;
@@ -55,8 +60,57 @@ struct AppState {
     allowed_origins: Arc<Vec<String>>,
 }
 
+/// 鍵の発行と失効。サーバーは起動せず、ファイルを書き換えて終える。
+fn board_key(command: Command) -> Result<(), String> {
+    let dir = std::env::var_os("AGENT_RELAY_BOARD_DIR")
+        .filter(|d| !d.is_empty())
+        .ok_or("AGENT_RELAY_BOARD_DIR を設定してください")?;
+    let dir = Path::new(&dir);
+    let mut keys = Keys::load(dir).map_err(|e| format!("鍵を読み込めません: {e}"))?;
+    let key = match command {
+        Command::KeyAdd { name, role } => Some(keys.issue(&name, role, now_secs())?),
+        Command::KeyRevoke { name } => {
+            keys.revoke(&name, now_secs())?;
+            None
+        }
+        Command::Serve | Command::Version | Command::Help => return Ok(()),
+    };
+    // 保存できていない鍵は表示しない
+    keys.save(dir)
+        .map_err(|e| format!("鍵を保存できません: {e}"))?;
+    if let Some(key) = key {
+        println!("{key}");
+    }
+    eprintln!("サーバーの再起動で反映されます");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match cli::parse(&args) {
+        Ok(Command::Serve) => {}
+        Ok(Command::Version) => {
+            println!("agent-relay {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Ok(Command::Help) => {
+            println!("{}", cli::USAGE);
+            return;
+        }
+        Ok(command) => {
+            if let Err(e) = board_key(command) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Err(e) => {
+            eprintln!("{e}\n{}", cli::USAGE);
+            std::process::exit(2);
+        }
+    }
+
     // 既定は localhost のみ。外部公開したい場合だけ明示的に上書きさせる
     let addr = std::env::var("AGENT_RELAY_ADDR").unwrap_or_else(|_| "127.0.0.1:8765".to_string());
 
