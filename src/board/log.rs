@@ -1,5 +1,6 @@
 //! 投稿の追記専用ログ。上限を超えた古い投稿はアーカイブへ移し、削除はしない。
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
@@ -214,40 +215,12 @@ impl Log {
     /// なければ新しい側から `limit` 件。
     pub fn read(&self, q: &Query) -> io::Result<Vec<Post>> {
         if let Some(after) = q.after {
-            let mut found = Vec::new();
-            // 監査画面が繰り返し読むので、要らないアーカイブは開かない
-            let wanted = after.saturating_add(1);
-            let firsts = if wanted < self.oldest_id() {
-                archives(&self.dir)?
-            } else {
-                Vec::new()
-            };
-            for (i, &first) in firsts.iter().enumerate() {
-                if q.before.is_some_and(|before| first >= before) {
-                    break;
-                }
-                if firsts.get(i + 1).is_some_and(|&next| next <= wanted) {
-                    continue;
-                }
-                for post in self.archived(&firsts, i)? {
-                    if found.len() >= q.limit {
-                        return Ok(found);
-                    }
-                    let post = post?;
-                    if q.matches(&post) {
-                        found.push(post);
-                    }
-                }
-            }
-            let rest = q.limit - found.len();
-            found.extend(
-                self.posts
-                    .iter()
-                    .filter(|p| q.matches(p))
-                    .take(rest)
-                    .cloned(),
-            );
-            return Ok(found);
+            return self
+                .ascending(after, q.before)?
+                .filter(|post| post.as_ref().map_or(true, |p| q.matches(p)))
+                .take(q.limit)
+                .map(|post| post.map(Cow::into_owned))
+                .collect();
         }
 
         // 新しい順に集めて、最後に並べ直す
@@ -285,13 +258,46 @@ impl Log {
         Ok(found)
     }
 
+    /// id が `after` より後の投稿を、アーカイブから保持中まで昇順で返す。読むのは進めた分だけ。
+    /// `before` 以降から始まるアーカイブは開かない。
+    pub fn ascending(
+        &self,
+        after: u64,
+        before: Option<u64>,
+    ) -> io::Result<impl Iterator<Item = io::Result<Cow<'_, Post>>>> {
+        // 監査画面が繰り返し読むので、要らないアーカイブは開かない
+        let wanted = after.saturating_add(1);
+        let firsts = if wanted < self.oldest_id() {
+            archives(&self.dir)?
+        } else {
+            Vec::new()
+        };
+        let needed: Vec<usize> = (0..firsts.len())
+            .filter(|&i| {
+                before.is_none_or(|before| firsts[i] < before)
+                    && firsts.get(i + 1).is_none_or(|&next| next > wanted)
+            })
+            .collect();
+        let archived = needed.into_iter().flat_map(move |i| {
+            let (posts, error) = match self.archived(&firsts, i) {
+                Ok(posts) => (Some(posts), None),
+                Err(e) => (None, Some(Err(e))),
+            };
+            error.into_iter().chain(posts.into_iter().flatten())
+        });
+        Ok(archived
+            .map(|post| post.map(Cow::Owned))
+            .chain(self.posts.iter().map(|p| Ok(Cow::Borrowed(p))))
+            .filter(move |post| post.as_ref().map_or(true, |p| p.id > after)))
+    }
+
     /// `firsts[i]` のアーカイブを1行ずつ読む。次のアーカイブか保持中の範囲に
     /// 入ったら打ち切るので、重なりがあっても同じ投稿は一度しか返らない。
     fn archived(
         &self,
         firsts: &[u64],
         i: usize,
-    ) -> io::Result<impl Iterator<Item = io::Result<Post>>> {
+    ) -> io::Result<impl Iterator<Item = io::Result<Post>> + use<>> {
         let oldest = self.oldest_id();
         let end = firsts.get(i + 1).map_or(oldest, |&next| next.min(oldest));
         let file = File::open(self.dir.join(archive_name(firsts[i])))?;

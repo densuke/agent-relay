@@ -38,10 +38,8 @@ pub struct Unread {
     pub cursor: u64,
     pub latest_id: u64,
     pub oldest_id: u64,
-    /// `posts` に載せきれなかった未読の件数。保持中の投稿だけを数える
+    /// `posts` に載せきれなかった未読の件数。アーカイブの分も数える
     pub remaining: usize,
-    /// 既読位置がアーカイブの範囲にあり、`posts` の前に欠けがある
-    pub unread_truncated: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -206,29 +204,36 @@ impl Board {
         self.cursors.get(agent).copied().unwrap_or_default()
     }
 
-    fn truncated(&self, cursor: u64) -> bool {
-        cursor + 1 < self.log.oldest_id()
-    }
-
-    pub fn unread(&self, agent: &str, after: u64, limit: usize) -> Unread {
+    /// 既読位置が保持範囲より古ければ、アーカイブも読む。
+    pub fn unread(&self, agent: &str, after: u64, limit: usize) -> Result<Unread, BoardError> {
         let cursor = self.cursor(agent).cursor;
-        let mut found = self.others(agent, cursor.max(after));
-        let posts = found
-            .by_ref()
-            .take(limit)
-            .map(|p| UnreadPost {
-                for_me: p.to.is_empty() || p.to.iter().any(|name| name == agent),
-                post: p.clone(),
-            })
-            .collect();
-        Unread {
+        let mut posts = Vec::new();
+        let mut remaining = 0;
+        for post in self
+            .log
+            .ascending(cursor.max(after), None)
+            .map_err(io_error)?
+        {
+            let post = post.map_err(io_error)?;
+            if post.from == agent {
+                continue;
+            }
+            if posts.len() < limit {
+                posts.push(UnreadPost {
+                    for_me: post.to.is_empty() || post.to.iter().any(|name| name == agent),
+                    post: post.into_owned(),
+                });
+            } else {
+                remaining += 1;
+            }
+        }
+        Ok(Unread {
             posts,
             cursor,
             latest_id: self.log.latest_id(),
             oldest_id: self.log.oldest_id(),
-            remaining: found.count(),
-            unread_truncated: self.truncated(cursor),
-        }
+            remaining,
+        })
     }
 
     /// 既読位置を進める。戻る指定と再送は、今の位置を返すだけ。
@@ -266,7 +271,7 @@ impl Board {
             name: name.into(),
             cursor,
             unread: self.others(name, cursor).count(),
-            unread_truncated: self.truncated(cursor),
+            unread_truncated: cursor + 1 < self.log.oldest_id(),
             acked_at,
             active,
         }
@@ -340,12 +345,12 @@ mod tests {
         let mut board = open(&dir);
         fill(&mut board, "muse", 2, 0);
 
-        assert_eq!(ids(&board.unread("duet", 0, 50)), [1, 2]);
-        assert_eq!(ids(&board.unread("duet", 0, 50)), [1, 2]);
-        let first = board.unread("duet", 0, 1);
+        assert_eq!(ids(&board.unread("duet", 0, 50).unwrap()), [1, 2]);
+        assert_eq!(ids(&board.unread("duet", 0, 50).unwrap()), [1, 2]);
+        let first = board.unread("duet", 0, 1).unwrap();
         assert_eq!((ids(&first), first.remaining), (vec![1], 1));
         board.ack("duet", 1, 10).unwrap();
-        assert_eq!(ids(&board.unread("duet", 0, 50)), [2]);
+        assert_eq!(ids(&board.unread("duet", 0, 50).unwrap()), [2]);
     }
 
     #[test]
@@ -407,7 +412,7 @@ mod tests {
         fill(&mut board, "muse", 1, 0);
         fill(&mut board, "duet", 1, 0);
 
-        assert_eq!(ids(&board.unread("muse", 0, 50)), [2]);
+        assert_eq!(ids(&board.unread("muse", 0, 50).unwrap()), [2]);
         assert_eq!(board.status("muse", true).unread, 1);
     }
 
@@ -419,7 +424,7 @@ mod tests {
             send(&mut board, "muse", new_post("本文", to, None), 0).unwrap();
         }
 
-        let unread = board.unread("duet", 0, 50);
+        let unread = board.unread("duet", 0, 50).unwrap();
         let for_me: Vec<bool> = unread.posts.iter().map(|p| p.for_me).collect();
         assert_eq!(for_me, [true, true, false]);
         assert_eq!(unread.posts[1].post.to, ["duet"]);
@@ -432,7 +437,7 @@ mod tests {
         fill(&mut board, "muse", 5, 0);
         board.ack("duet", 1, 10).unwrap();
 
-        let unread = board.unread("duet", 3, 50);
+        let unread = board.unread("duet", 3, 50).unwrap();
         assert_eq!(ids(&unread), [4, 5]);
         assert_eq!((unread.cursor, unread.remaining), (1, 0));
     }
@@ -455,7 +460,7 @@ mod tests {
         for body in ["", " \n\t　"] {
             invalid(send(&mut board, "muse", new_post(body, &[], None), 0));
         }
-        assert_eq!(board.unread("duet", 0, 50).latest_id, 0);
+        assert_eq!(board.unread("duet", 0, 50).unwrap().latest_id, 0);
     }
 
     #[test]
@@ -491,7 +496,7 @@ mod tests {
         };
         let mut board = Board::open(&dir.0, limits).unwrap();
         fill(&mut board, "muse", 5, 0);
-        assert!(board.unread("duet", 0, 50).oldest_id > 1);
+        assert!(board.unread("duet", 0, 50).unwrap().oldest_id > 1);
         assert!(board.status("duet", true).unread_truncated);
 
         let reply = send(&mut board, "duet", new_post("返信", &[], Some(1)), 0).unwrap();
@@ -563,24 +568,58 @@ mod tests {
     }
 
     #[test]
-    fn 既読位置がアーカイブの範囲なら未読の欠けを知らせる() {
-        let dir = TempDir::new("truncated");
+    fn アーカイブをまたいで未読を漏れなく順に受け取れる() {
+        let dir = TempDir::new("paging");
         let limits = Limits {
             max_posts: 4,
             ..Limits::default()
         };
         let mut board = Board::open(&dir.0, limits).unwrap();
-        fill(&mut board, "muse", 1, 0);
-        board.ack("duet", 1, 0).unwrap();
-        fill(&mut board, "muse", 4, 0);
+        for i in 1..=14 {
+            fill(&mut board, if i % 3 == 0 { "duet" } else { "muse" }, 1, 0);
+        }
+        let expected: Vec<u64> = (1..=14).filter(|i| i % 3 != 0).collect();
+        assert!(board.unread("duet", 0, 1).unwrap().oldest_id > 8);
 
-        // 1,2 はアーカイブ済み。既読位置 1 では 2 が欠ける
-        let unread = board.unread("duet", 0, 2);
-        assert_eq!((unread.cursor, unread.oldest_id), (1, 3));
-        assert_eq!((ids(&unread), unread.remaining), (vec![3, 4], 1));
-        assert!(unread.unread_truncated);
-        board.ack("duet", 2, 0).unwrap();
-        assert!(!board.unread("duet", 0, 2).unread_truncated);
+        let mut seen: Vec<u64> = Vec::new();
+        while seen.len() < expected.len() {
+            let page = board.unread("duet", 0, 2).unwrap();
+            let got = ids(&page);
+            assert!(!got.is_empty(), "{seen:?}");
+            seen.extend(&got);
+            assert_eq!(page.remaining, expected.len() - seen.len());
+            board.ack("duet", got[got.len() - 1], 0).unwrap();
+        }
+        assert_eq!(seen, expected);
+        assert!(board.unread("duet", 0, 2).unwrap().posts.is_empty());
+    }
+
+    #[test]
+    fn 保持中の範囲の未読はアーカイブを開かない() {
+        let dir = TempDir::new("retained");
+        let limits = Limits {
+            max_posts: 4,
+            ..Limits::default()
+        };
+        let mut board = Board::open(&dir.0, limits).unwrap();
+        fill(&mut board, "muse", 9, 0);
+        for entry in std::fs::read_dir(&dir.0).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_string_lossy().contains("archive-") {
+                std::fs::write(path, "壊れている\n").unwrap();
+            }
+        }
+        let oldest = board.status("duet", true);
+        assert!(oldest.unread_truncated);
+        assert!(matches!(
+            board.unread("duet", 0, 50),
+            Err(BoardError::Io(_))
+        ));
+
+        let first = 10 - oldest.unread as u64;
+        board.ack("duet", first - 1, 0).unwrap();
+        let unread = board.unread("duet", 0, 50).unwrap();
+        assert_eq!(ids(&unread), (first..=9).collect::<Vec<_>>());
     }
 
     #[test]
@@ -589,10 +628,10 @@ mod tests {
         let mut board = open(&dir);
         fill(&mut board, "muse", 2, 0);
         std::fs::create_dir(dir.0.join("cursors.json.tmp")).unwrap();
-        let before = serde_json::to_value(board.unread("duet", 0, 50)).unwrap();
+        let before = serde_json::to_value(board.unread("duet", 0, 50).unwrap()).unwrap();
 
         assert!(matches!(board.ack("duet", 2, 10), Err(BoardError::Io(_))));
-        let after = serde_json::to_value(board.unread("duet", 0, 50)).unwrap();
+        let after = serde_json::to_value(board.unread("duet", 0, 50).unwrap()).unwrap();
         assert_eq!(after, before);
     }
 

@@ -127,7 +127,7 @@ impl Service {
         object(args)?;
         let after = uint(args, "after")?.unwrap_or(0);
         let limit = limit(args)?;
-        Ok(json!(lock(board).unread(&c.name, after, limit)))
+        Ok(json!(lock(board).unread(&c.name, after, limit)?))
     }
 
     pub fn ack(&self, c: &Caller, args: &Value, now: u64) -> Result<Value, ApiError> {
@@ -382,6 +382,20 @@ pub(crate) mod tests {
         assert_eq!(status(svc.ack(&muse, &json!({"id": 1}), 0)), unavailable);
         assert_eq!(status(svc.agents()), unavailable);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    }
+
+    #[test]
+    fn 壊れた鍵ファイルでは503になり書き換えない() {
+        let f = Fixture::new("broken-keys");
+        let path = f.dir.join("keys.json");
+        std::fs::write(&path, "{ 壊れている").unwrap();
+
+        let svc = Service::open(&f.dir);
+        assert_eq!(
+            status(svc.authenticate(f.key("muse"))),
+            (503, "unavailable")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ 壊れている");
     }
 
     #[test]
