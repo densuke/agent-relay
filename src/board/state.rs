@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::latest::Latest;
 use super::log::{Limits, Log, Post, Query, page};
 use super::{BODY_MAX, DAY_MAX, HOUR_MAX, PAGE_BYTES};
 
@@ -92,6 +93,7 @@ pub struct Board {
     dir: PathBuf,
     log: Log,
     cursors: BTreeMap<String, Cursor>,
+    latest: Latest,
 }
 
 impl Board {
@@ -113,6 +115,7 @@ impl Board {
         }
         Ok(Board {
             dir: dir.to_path_buf(),
+            latest: Latest::load(&log),
             log,
             cursors,
         })
@@ -163,6 +166,7 @@ impl Board {
             body: new.body,
         };
         self.log.append(post.clone()).map_err(io_error)?;
+        self.latest.note(&post);
         Ok(post)
     }
 
@@ -269,6 +273,11 @@ impl Board {
     /// 2つ目の値は、読んだ向きに続きがあるか。
     pub fn read(&self, q: &Query) -> Result<(Vec<Post>, bool), BoardError> {
         self.log.read(q).map_err(io_error)
+    }
+
+    /// 本人以外が書いた、本人宛てか全員宛ての最新の id。無ければ 0。ファイルは読まない。
+    pub fn latest(&self, name: &str) -> u64 {
+        self.latest.get(name)
     }
 
     pub fn status(&self, name: &str, active: bool) -> AgentStatus {

@@ -162,6 +162,14 @@ impl Service {
         Ok(json!({ "posts": posts, "more": more }))
     }
 
+    /// 鍵なしで呼べる。発行したことのないエージェントの名前には 0 を返す。
+    pub fn latest(&self, args: &Value) -> Result<Value, ApiError> {
+        let (keys, board) = self.state()?;
+        let name = string(args, "for")?.ok_or_else(|| invalid("for は必須です"))?;
+        let known = keys.agents().any(|e| e.name == name);
+        Ok(json!(if known { lock(board).latest(&name) } else { 0 }))
+    }
+
     pub fn agents(&self) -> Result<Value, ApiError> {
         let (keys, board) = self.state()?;
         let board = lock(board);
