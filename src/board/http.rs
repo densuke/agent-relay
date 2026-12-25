@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::{DefaultBodyLimit, FromRequest, Query, Request, State},
-    http::{HeaderMap, Method, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::any,
 };
@@ -63,6 +63,11 @@ async fn handle(State(state): State<BoardState>, request: Request) -> Response {
         ];
         return (headers, file).into_response();
     }
+    if request.uri().path() == "/board/latest" {
+        return latest(state.svc, request)
+            .await
+            .unwrap_or_else(|e| failure(&e));
+    }
     // メモリ上の照合だけで、ファイルもロックも触らないのでそのまま呼ぶ。
     // 鍵がなくても呼ぶのは、開けなかった掲示板を 503 にするため
     let caller = match state.svc.authenticate(bearer(request.headers())) {
@@ -78,6 +83,20 @@ async fn handle(State(state): State<BoardState>, request: Request) -> Response {
     dispatch(state.svc, caller, request)
         .await
         .unwrap_or_else(|e| failure(&e))
+}
+
+/// 新着の有無だけを知るための口。鍵を渡せないスクリプトが繰り返し読むので、鍵なしで返す。
+async fn latest(svc: Arc<Service>, request: Request) -> Result<Response, ApiError> {
+    if request.method() != Method::GET {
+        return Err(method_not_allowed());
+    }
+    let args = query(request.uri())?;
+    let mut response = blocking(StatusCode::OK, move || svc.latest(&args)).await;
+    // 途中のキャッシュが古い値を返すと、新着に気づけない
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 async fn dispatch(svc: Arc<Service>, c: Caller, request: Request) -> Result<Response, ApiError> {
@@ -603,6 +622,105 @@ mod tests {
     fn ログの経路から制御文字を落とし長さを切る() {
         assert_eq!(printable("/board/a\nb\u{1b}c 日"), "/board/abc");
         assert_eq!(printable(&"a".repeat(500)).len(), 100);
+    }
+
+    /// 鍵なしで `/board/latest` を読む。
+    async fn latest(app: &Router, query: &str) -> (u16, Value) {
+        let uri = format!("/board/latest{query}");
+        let (status, _, value) = send(app, "GET", &uri, &[], "").await;
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn 最新のidは鍵なしで整数だけを返す() {
+        let f = Fixture::new("http-latest");
+        let app = board(&f);
+        assert_eq!(latest(&app, "?for=duet").await, (200, json!(0)));
+
+        let secret = r#"{"body":"秘密の本文","to":["duet"]}"#;
+        call(&app, &f, "muse", "POST", "/board/posts", secret).await;
+        // 本文が整数そのもので、ほかの情報が付かない
+        assert_eq!(latest(&app, "?for=duet").await, (200, json!(1)));
+        assert_eq!(latest(&app, "?for=muse").await, (200, json!(0)));
+
+        call(
+            &app,
+            &f,
+            "muse",
+            "POST",
+            "/board/posts",
+            r#"{"body":"全員"}"#,
+        )
+        .await;
+        assert_eq!(latest(&app, "?for=duet").await, (200, json!(2)));
+        assert_eq!(latest(&app, "?for=muse").await, (200, json!(0)));
+
+        let (_, headers, _) = send(&app, "GET", "/board/latest?for=duet", &[], "").await;
+        assert_eq!(headers["cache-control"], "no-store");
+    }
+
+    #[tokio::test]
+    async fn 最新のidは知らない名前と閲覧者に0を返す() {
+        let f = Fixture::new("http-latest-unknown");
+        let app = board(&f);
+        call(
+            &app,
+            &f,
+            "muse",
+            "POST",
+            "/board/posts",
+            r#"{"body":"全員"}"#,
+        )
+        .await;
+        let long = format!("?for={}", "a".repeat(5_000));
+        for query in ["?for=nobody", "?for=me", "?for=", "?for=%E6%97%A5", &long] {
+            assert_eq!(latest(&app, query).await, (200, json!(0)), "{query:.40}");
+        }
+    }
+
+    #[tokio::test]
+    async fn 最新のidはforがなければ400で違うメソッドは405() {
+        let f = Fixture::new("http-latest-invalid");
+        let app = board(&f);
+        for query in ["", "?", "?agent=muse"] {
+            let (status, body) = latest(&app, query).await;
+            assert_eq!(status, 400, "{query}");
+            assert_eq!(body["error"]["code"], "invalid", "{body}");
+        }
+        let (status, _, _) = send(&app, "POST", "/board/latest?for=muse", &[], "").await;
+        assert_eq!(status, 405);
+        let origin = [("origin", "https://evil.example")];
+        let (status, _, _) = send(&app, "GET", "/board/latest?for=muse", &origin, "").await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn 最新のidを読んでも既読位置は変わらない() {
+        let f = Fixture::new("http-latest-cursor");
+        let app = board(&f);
+        call(
+            &app,
+            &f,
+            "muse",
+            "POST",
+            "/board/posts",
+            r#"{"body":"全員"}"#,
+        )
+        .await;
+        assert_eq!(latest(&app, "?for=duet").await, (200, json!(1)));
+        let (_, unread) = call(&app, &f, "duet", "GET", "/board/unread", "").await;
+        assert_eq!(
+            (&unread["cursor"], &unread["posts"][0]["id"]),
+            (&json!(0), &json!(1))
+        );
+        assert!(!f.dir.join("cursors.json").exists());
+    }
+
+    #[tokio::test]
+    async fn 掲示板が壊れていれば最新のidは503() {
+        let f = Fixture::new("http-latest-broken");
+        std::fs::write(f.dir.join("keys.json"), "{ 壊れている").unwrap();
+        assert_eq!(latest(&board(&f), "?for=muse").await.0, 503);
     }
 
     const UI_PATHS: [(&str, &str); 3] = [

@@ -24,6 +24,7 @@ thread_local! {
 
 pub mod http;
 pub mod keys;
+pub mod latest;
 pub mod log;
 pub mod mcp;
 pub mod service;
